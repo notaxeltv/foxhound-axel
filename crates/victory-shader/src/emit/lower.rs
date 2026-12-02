@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, flags};
+use super::shader::{Shader, SLOT_VIEW_BLOCKS, VIEW_BLOCK_SHIFT, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -1433,10 +1433,17 @@ fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit / size / block layout, where the raw twins of
+/// its views start, and what it writes for the console's own hardware.
+pub fn host_settings() -> [u32; 6] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::heap_views(),
+        u32::from(super::shader::view_blocks()),
+        super::shader::raw_views(),
+        host_rdna(),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -8425,6 +8432,31 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Host heap index for a title view-heap index from root parameter
+    /// `root`: unchanged except for [`RootType::ResourceHeap`] when the host
+    /// holds title slots by blocks ([`super::shader::view_blocks`]) — then
+    /// `table[index >> VIEW_BLOCK_SHIFT] + (index & mask)` via [`SLOT_VIEW_BLOCKS`].
+    fn host_index(&mut self, root: Option<RootType>, index: V, sampler: bool) -> V {
+        if sampler || root != Some(RootType::ResourceHeap) || !super::shader::view_blocks() {
+            return index;
+        }
+        let c = self.cur;
+        // Title indices can exceed the host's physical heap under VIEW_BLOCKS;
+        // clamp only to the console title span before the block-table load.
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let over = self.s.m.cmp(c, pred::IUGT, index, last);
+        let index = self.s.m.select(c, over, last, index);
+        let shift = self.s.m.i32(VIEW_BLOCK_SHIFT);
+        let block = self.s.m.bin(c, Bin::LShr, index, shift);
+        let two = self.s.m.i32(2);
+        let at = self.s.m.bin(c, Bin::Shl, block, two);
+        let table = self.s.root_srv_handle(SLOT_VIEW_BLOCKS);
+        let first = self.raw_dwords(table, at, 1)[0];
+        let within = self.s.m.i32((1 << VIEW_BLOCK_SHIFT) - 1);
+        let within = self.s.m.bin(c, Bin::And, index, within);
+        self.s.m.bin(c, Bin::Add, first, within)
+    }
+
     /// The heap index of the descriptor at dword `first` of what the global
     /// load at `load` reads, in each lane: its address (base plus offsets)
     /// over the descriptor size.
@@ -8434,7 +8466,8 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
@@ -8464,7 +8497,8 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(self.host_index(root, index, sampler))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -8474,7 +8508,8 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
@@ -8504,7 +8539,8 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(self.host_index(root, index, sampler))
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

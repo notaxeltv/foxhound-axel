@@ -29,6 +29,15 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root SRV of the host's view-block table in [`ROOT_CBV_SPACE`], read
+/// only by shaders translated for a host that holds the title's view slots
+/// by blocks ([`set_view_heap`]). Dword `b` is the host heap index of the
+/// first of the title slots `b << VIEW_BLOCK_SHIFT ..`. Upstream #1779 used
+/// slot 254; here that is [`SLOT_MEMORY`], so this fork uses 251.
+pub const SLOT_VIEW_BLOCKS: u8 = 251;
+/// Title view slots come in blocks of `1 << VIEW_BLOCK_SHIFT` when the host
+/// holds them by blocks: a block's slots follow each other in the host heap.
+pub const VIEW_BLOCK_SHIFT: u32 = 10;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -155,14 +164,77 @@ pub(crate) struct Geometry {
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Host view-heap size and whether title slots are held by blocks ([`set_view_heap`]).
+/// Defaults: [`SLOT_STRIDES_COUNT`] views, no blocks (same DXIL as before).
+static VIEW_HEAP: [std::sync::atomic::AtomicU32; 2] = [
+    std::sync::atomic::AtomicU32::new(SLOT_STRIDES_COUNT),
+    std::sync::atomic::AtomicU32::new(0),
+];
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test override of [`VIEW_HEAP`] so one thread can translate for a
+    /// capped/blocked host without changing neighbours.
+    pub(crate) static TEST_VIEW_HEAP: std::cell::Cell<Option<(u32, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn view_heap() -> (u32, bool) {
+    #[cfg(test)]
+    if let Some(heap) = TEST_VIEW_HEAP.get() {
+        return heap;
+    }
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    (VIEW_HEAP[0].load(relaxed), VIEW_HEAP[1].load(relaxed) != 0)
+}
+
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+    // Keep heap_views() aligned with the clamp when only the null slot is set
+    // (legacy probe path): views = null + 1, blocks unchanged.
+    if null_slot != 0 {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        VIEW_HEAP[0].store((null_slot + 1).clamp(4, SLOT_STRIDES_COUNT), relaxed);
+    }
 }
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
-    VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+    let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    if limit != 0 {
+        return limit;
+    }
+    // When only [`set_view_heap`] was used: last slot is the clamp target.
+    heap_views().saturating_sub(1)
+}
+
+/// Slots of the host's view heaps; view indices are clamped below this.
+pub fn heap_views() -> u32 {
+    view_heap().0
+}
+
+/// Whether title slots are held by blocks and heap-direct indices go through
+/// [`SLOT_VIEW_BLOCKS`].
+pub fn view_blocks() -> bool {
+    view_heap().1
+}
+
+/// Host null raw buffer view index (UAV sits one below): two below the end.
+pub fn null_buffer_view() -> u32 {
+    heap_views().saturating_sub(2)
+}
+
+/// For hosts whose shader-visible view heaps are smaller than
+/// [`SLOT_STRIDES_COUNT`] (NVIDIA: 1_000_000): every view heap has `views`
+/// slots and, with `blocks`, holds the title's slots by blocks. Also sets
+/// the clamp null slot to `views - 1` so [`view_heap_limit`] stays consistent.
+pub fn set_view_heap(views: u32, blocks: bool) {
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let views = views.clamp(4, SLOT_STRIDES_COUNT);
+    VIEW_HEAP[0].store(views, relaxed);
+    VIEW_HEAP[1].store(u32::from(blocks), relaxed);
+    VIEW_LIMIT.store(views - 1, relaxed);
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).

@@ -137,11 +137,13 @@ struct List {
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
-/// at, then the host list that runs once they are met.
+/// at, then the host list that runs once they are met, and the dynamic
+/// descriptor slots that list's commands still name ([`crate::draw::State::take_tables`]).
 #[cfg(windows)]
 struct Part {
     waits: Vec<ValueWait>,
     host: crate::host::HostList,
+    tables: crate::draw::State,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -415,7 +417,16 @@ fn cut(this: This, wait: ValueWait) {
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+        let tables = list
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_tables();
+        list.earlier.push(Part {
+            waits,
+            host: done,
+            tables,
+        });
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -449,9 +460,10 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// and leaves each list a new, closed host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
-/// waits join the entry before them. The list's upload memory and draw
-/// state (its dynamic descriptor slots) go with its last part, which runs
-/// last.
+/// waits join the entry before them. Each part carries the dynamic
+/// descriptor slots its host list still names (taken at [`cut`]); they are
+/// released when that part's submission has run, not held until the last
+/// part finishes.
 /// shortcut: a list the submission names a second time runs again only if
 /// it has one part and that part is in the entry being filled; otherwise
 /// the second naming is dropped (logged once).
@@ -504,7 +516,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     Detached {
                         host: part.host,
                         _uploads: Vec::new(),
-                        _state: Default::default(),
+                        _state: part.tables,
                     },
                 )
             })
@@ -2319,7 +2331,16 @@ fn value_written(this: This, address: u64, value: u64) {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
             let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: done });
+            let tables = list
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_tables();
+            list.earlier.push(Part {
+                waits,
+                host: done,
+                tables,
+            });
         }
         if let Some(host) = list.host.as_ref() {
             list.state

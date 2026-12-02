@@ -104,7 +104,19 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    // Limited hosts (≤32 GiB RAM) keep a tighter ahead queue; a 12 GB card
+    // with a ≥11 GiB planning budget can take the full `MOST` without the
+    // commit spikes that forced the 32 MiB floor on 8–10 GB cards.
+    let most = if crate::residency::limited_host_ram() {
+        let vram = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+        if crate::residency::prefetch_soft_staging(vram) >= 1 << 30 {
+            MOST
+        } else {
+            32 << 20
+        }
+    } else {
+        MOST
+    };
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0

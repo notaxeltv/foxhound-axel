@@ -4,6 +4,11 @@
 //! order: slot `i` is made from what the title wrote at slot `i`, when it
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
+//!
+//! A host that caps its view heaps below what translated shaders index by
+//! default (NVIDIA: 1,000,000 slots) cannot keep that order for a title
+//! heap larger than its own: there a view heap holds the title's slots by
+//! blocks ([`Blocks`]), and shaders find a title slot through its block.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,7 +139,14 @@ pub(crate) struct HostHeap {
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
+    /// With [`Blocks`], this is the host span for title blocks (including
+    /// the null block), not the title heap's own count ([`Self::title`]).
     count: u32,
+    /// The title heap's slot count (may exceed [`Self::count`] under blocks).
+    title: u32,
+    /// Where title slots lie when the host caps its view heaps; `None` means
+    /// title slot `i` is host slot `i`.
+    blocks: Option<Blocks>,
     /// Dynamic slots past `count`: [`DYNAMIC`] in view heaps, none in
     /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
@@ -181,6 +193,14 @@ pub(crate) struct HostHeap {
     /// had taken them all, every later table of the frame searched every
     /// slot before it was refused.
     free: std::sync::atomic::AtomicU32,
+    /// Slot pairs for host copies' views (`crate::memory`): next never
+    /// taken and those given back. Live past the dynamic range up to
+    /// [`Self::pairs_end`] on a capped/blocks heap; otherwise empty so
+    /// [`Self::pair`] / [`Self::pair_run`] fall back to dynamic slots.
+    pairs: Mutex<(u32, Vec<u32>)>,
+    /// Exclusive end of the reserved pairs region (null UAV / SRV / clamp
+    /// sit at and above this on a capped heap).
+    pairs_end: u32,
     /// The shortest table that found no run of free slots since slots were
     /// last given back (changed under `next`'s lock; `u32::MAX`: none).
     /// Until something is given back the free runs only shrink, so a table
@@ -2082,7 +2102,9 @@ pub(crate) fn slot_story(slot: u32) -> String {
     super::with_view_heap(|host| {
         let (index, twin) = if host.raw != 0 && slot >= host.raw { (slot - host.raw, true) } else { (slot, false) };
         let mut text = if index < host.count {
-            format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
+            // Under VIEW_BLOCKS `index` is already the remapped host slot.
+            let kind = if host.blocks_gpu().is_some() { "host" } else { "title" };
+            format!("{kind} slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
             let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
@@ -2230,7 +2252,18 @@ pub(crate) fn probe_view_limit() {
             raw_twins = twins,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
-        victory_shader::emit::set_view_heap_limit(views - 1);
+        if views < victory_shader::emit::SLOT_STRIDES_COUNT {
+            let (title, dynamic, _) = capped_layout(views);
+            tracing::info!(
+                views,
+                blocks = title / BLOCK,
+                dynamic,
+                "the host caps shader-visible view heaps: shaders are translated for heaps of that size, which hold a title heap's slots by blocks of {BLOCK}"
+            );
+            victory_shader::emit::set_view_heap(views, true);
+        } else {
+            victory_shader::emit::set_view_heap_limit(views - 1);
+        }
     });
 }
 
@@ -2246,6 +2279,121 @@ pub(crate) fn probe_view_limit() {
 /// for it, and the card stopped within frames). 2^18 leaves 737,000; a
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
+
+/// Host-copy view pairs reserved at the end of a capped layout (#1779).
+/// Match upstream (`1 << 14`): trimming this for more title blocks (4112)
+/// filled the map sooner and forced steal thrash; locality with GROUP=4
+/// behaves closer to Marvisak/VIctory's port on the same NVIDIA 1M cap.
+const CAPPED_PAIRS: u32 = 1 << 14;
+/// Title slots per block (`victory_shader::emit::VIEW_BLOCK_SHIFT`).
+const BLOCK: u32 = 1 << victory_shader::emit::VIEW_BLOCK_SHIFT;
+/// No host block assigned.
+const NONE: u32 = u32::MAX;
+/// Prefer allocating host blocks in contiguous groups so tables spanning
+/// neighbouring title blocks stay in one run (upstream #1779: 4).
+const GROUP: usize = 4;
+
+/// How a capped host view heap of `views` slots is shared: title room,
+/// dynamic, and pair slots. Last three slots stay null (null UAV/SRV/clamp).
+fn capped_layout(views: u32) -> (u32, u32, u32) {
+    let room = views.saturating_sub(3);
+    let dynamic = DYNAMIC.min(room / 2);
+    let pairs = CAPPED_PAIRS.min(room / 8) & !1;
+    (room - dynamic - pairs, dynamic, pairs)
+}
+
+/// Concurrent remapped title-slot room on the NVIDIA 1M heap (diagnostic line).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn capped_title_room() -> u32 {
+    capped_layout(PORTABLE_VIEWS).0
+}
+
+/// View-block table and sparse host-block map for a capped NVIDIA heap.
+struct Blocks {
+    /// Upload buffer + GPU VA + mapped base of dword[block] → host first slot.
+    table: (ID3D12Resource, u64, usize),
+    /// Host slot of the permanently-null title block.
+    null: u32,
+    sparse: bool,
+    map: Mutex<BlockMap>,
+}
+
+struct BlockMap {
+    host: Vec<u32>,
+    taken: Vec<bool>,
+    /// Host block is being wiped after orphan reclaim; not allocatable yet.
+    wiping: Vec<bool>,
+    views: Vec<u32>,
+    held: Vec<u64>,
+    peak: usize,
+}
+
+impl BlockMap {
+    /// Host blocks marked `taken` that no title block points at (interrupted
+    /// vacate wipe). Marks them `wiping` so a concurrent `place` cannot claim
+    /// or re-heal them mid-wipe; clear `taken`/`wiping` after wipe.
+    fn reclaim_orphans(&mut self) -> Vec<u32> {
+        let mut freed = Vec::new();
+        for h in 0..self.taken.len() {
+            if self.taken[h]
+                && !self.wiping[h]
+                && !self.host.iter().any(|&b| b == h as u32)
+            {
+                self.wiping[h] = true;
+                freed.push(h as u32);
+            }
+        }
+        freed
+    }
+
+    fn take(&mut self, block: usize) -> Option<u32> {
+        // Upstream order: neighbour, GROUP run, then any hole. Skipping the
+        // foxhound "pair" mid-tier matches Marvisak #1779 and keeps freelist
+        // locality for `run()` / fresh-table avoidance.
+        let free = |h: usize| {
+            self.taken.get(h) == Some(&false) && self.wiping.get(h) != Some(&true)
+        };
+        let mapped = |b: Option<usize>| {
+            b.and_then(|b| self.host.get(b))
+                .filter(|&&h| h != NONE)
+                .map(|&h| h as usize)
+        };
+        let after = mapped(block.checked_sub(1)).map(|h| h + 1).filter(|&h| free(h));
+        let before = || mapped(Some(block + 1)).and_then(|h| h.checked_sub(1)).filter(|&h| free(h));
+        let group = || (0..self.taken.len()).step_by(GROUP).find(|&h| (h..h + GROUP).all(&free));
+        let any = || (0..self.taken.len()).find(|&h| free(h));
+        let Some(h) = after.or_else(before).or_else(group).or_else(any) else {
+            static FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let times = FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::warn!(
+                    times,
+                    of = self.taken.len(),
+                    title_block = block,
+                    "host view heap: every title block is in use; a further title block gets none"
+                );
+            }
+            return None;
+        };
+        self.taken[h] = true;
+        self.host[block] = h as u32;
+        let used = self.taken.iter().filter(|&&taken| taken).count();
+        if used > self.peak && (used.is_power_of_two() || used % 64 == 0) {
+            tracing::info!(used, of = self.taken.len(), "host view heap: blocks of title slots in use");
+        }
+        self.peak = self.peak.max(used);
+        Some(h as u32)
+    }
+}
+
+impl Blocks {
+    fn write(&self, block: usize, first: u32) {
+        // SAFETY: mapped dword for each title block entry.
+        unsafe {
+            (self.table.2 as *mut u32).add(block).write_volatile(first);
+        }
+    }
+}
 
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
@@ -2267,17 +2415,17 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
-/// [`dynamic_slots`] on a host heap capped at [`PORTABLE_VIEWS`] (NVIDIA): 393,216
-/// (`VICTORY_DYNAMIC_SLOTS` in its place, at least [`DYNAMIC`], at most half the heap),
-/// leaving the title 606,783 slots. [`DYNAMIC`] ran out in play on the RTX 4070 SUPER
-/// ("no free dynamic descriptor slots", sessions of 2026-11-30, minutes before missing and
-/// black ground patches were seen); VIctory-NVIDIA d7c2d8a7 (trustno1-coder) measured up to
-/// 1,900 draws dropped in five seconds with 262,144 and none with 393,216 on a recorded walk,
-/// no title slot past 475,711 asked for.
+/// [`dynamic_slots`] on a host heap capped at [`PORTABLE_VIEWS`] (NVIDIA):
+/// [`DYNAMIC`] (`VICTORY_DYNAMIC_SLOTS` in its place, at least [`DYNAMIC`], at most
+/// half the heap), leaving the title 737,855 slots. A larger default carve-out
+/// (393,216) left only 606,783 title slots and dropped ~131k more views into the
+/// null/dynamic region (foxhound #105). Fresh tables now reserve from their first
+/// used entry (`fresh_table_range`), so [`DYNAMIC`] covers the walk that needed
+/// 393k when every table started at entry 0.
 fn capped_dynamic(null: u32) -> u32 {
     static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse().ok()));
-    (asked.unwrap_or(DYNAMIC + (DYNAMIC >> 1)).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
+    (asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
 }
 
 fn constant_host_and_holds() -> Option<(&'static crate::host::Host, bool)> {
@@ -2317,6 +2465,11 @@ fn find_free_run(taken: &[bool], cursor: usize, n: usize) -> Option<usize> {
         })
 }
 
+thread_local! {
+    /// This thread is in [`HostHeap::mirror_for_pass`] (heap buffer pass).
+    static IN_BUFFER_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2349,16 +2502,86 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
-        let (heap, count, size) = if null == 0 {
+        let views = if sampler {
+            0
+        } else {
+            victory_shader::emit::heap_views()
+        };
+        let title = count;
+        let mut blocks = None;
+        let (heap, count, extra, size) = if sampler || null == 0 {
+            let extra = if sampler { 0 } else { dynamic_slots(count, null) };
             match make(count + extra) {
-                Ok(heap) => (heap, count, count + extra),
+                Ok(heap) => (heap, count, extra, count + extra),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
                     return None;
                 }
             }
+        } else if victory_shader::emit::view_blocks() && views < victory_shader::emit::SLOT_STRIDES_COUNT && raw == 0 {
+            // NVIDIA capped heap: title slots by blocks; full `views` descriptors.
+            // Always (not only when the title overflows): shaders are translated
+            // with `view_blocks()` after `probe_view_limit`, so every view heap
+            // must expose the block table. `capped_layout` also reserves
+            // `CAPPED_PAIRS` past dynamic for `crate::memory` copy views.
+            let (room, dynamic, _) = capped_layout(views);
+            let (wanted, fit) = (count.div_ceil(BLOCK), room / BLOCK);
+            let Some(host_blocks) = fit.checked_sub(1).map(|fit| fit.min(wanted)) else {
+                tracing::warn!(count, views, "no host descriptor heap: no room for a block of title slots");
+                return None;
+            };
+            let sparse = wanted > host_blocks;
+            if sparse {
+                tracing::info!(
+                    count,
+                    wanted,
+                    host_blocks,
+                    dynamic,
+                    "host view heap capped at {views}: the title's slots get host slots by blocks of {BLOCK}, as it writes views"
+                );
+            }
+            let null_block = host_blocks * BLOCK;
+            let entries = wanted.max(victory_shader::emit::SLOT_STRIDES_COUNT / BLOCK);
+            let Some((table, data)) = host.upload_buffer(u64::from(entries) * 4) else {
+                tracing::warn!(count, views, "no host descriptor heap: no view-block table");
+                return None;
+            };
+            crate::host::name(&table, || "view blocks".into());
+            // SAFETY: mapped upload buffer of `entries` dwords.
+            let gpu = unsafe {
+                for block in 0..entries {
+                    let first = if sparse || block >= wanted {
+                        null_block
+                    } else {
+                        block * BLOCK
+                    };
+                    data.cast::<u32>().add(block as usize).write_volatile(first);
+                }
+                table.GetGPUVirtualAddress()
+            };
+            blocks = Some(Blocks {
+                table: (table, gpu, data as usize),
+                null: null_block,
+                sparse,
+                    map: Mutex::new(BlockMap {
+                    host: (0..wanted).map(|b| if sparse { NONE } else { b }).collect(),
+                    taken: vec![!sparse; host_blocks as usize],
+                    wiping: vec![false; host_blocks as usize],
+                    views: vec![0; wanted as usize],
+                    held: vec![0; if sparse { count.div_ceil(64) as usize } else { 0 }],
+                    peak: 0,
+                }),
+            });
+            let host_count = null_block + BLOCK;
+            match make(views) {
+                Ok(heap) => (heap, host_count, dynamic, views),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, views, "no host descriptor heap");
+                    return None;
+                }
+            }
         } else {
+            let extra = dynamic_slots(count, null);
             let size = if raw == 0 { null + 1 } else { 2 * raw };
             let fitted = if count + extra <= null {
                 count
@@ -2369,7 +2592,7 @@ impl HostHeap {
                 null - extra
             };
             match make(size) {
-                Ok(heap) => (heap, fitted, size),
+                Ok(heap) => (heap, fitted, extra, size),
                 Err(e) => {
                     tracing::warn!(error = %e, count, size, "no host view heap");
                     return None;
@@ -2383,7 +2606,7 @@ impl HostHeap {
                 host.device.GetDescriptorHandleIncrementSize(kind),
             )
         };
-        tracing::debug!(count, sampler, "host descriptor heap");
+        tracing::debug!(count, title, sampler, "host descriptor heap");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -2405,7 +2628,20 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
-        let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
+        // Title-indexed queues cover the full title heap when blocks remap.
+        let title_slots = if sampler { 0 } else { title.max(count) };
+        let host_slots = count + extra;
+        // Pairs sit after dynamic, below the null UAV (views-3) / null SRV /
+        // clamp. On uncapped heaps with no spare room, pairs_end == start so
+        // pair()/pair_run() fall back to dynamic.
+        let null_view = if !sampler && size > 2 { size - 2 } else { 0 };
+        let pairs_end = if !sampler && null_view > host_slots && null_view < size {
+            null_view.saturating_sub(1)
+        } else {
+            host_slots
+        };
+        let kept_slots = host_slots.max(pairs_end);
+        let marks = std::sync::Arc::new(QueueMarks::new(title_slots as usize));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
@@ -2414,30 +2650,35 @@ impl HostHeap {
             cpu,
             step,
             count,
+            title,
+            blocks,
             dynamic: extra,
             sampler,
             raw,
-            twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            twins: (0..if raw == 0 { 0 } else { host_slots }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             #[cfg(feature = "diagnostics")]
             written: (0..if sampler || !crate::book::on() { 0 } else { size })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            // Host-slot keyed when blocks remap title → host.
             made: Made::new(count as usize),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept: (0..kept_slots).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
+            pairs: Mutex::new((host_slots, Vec::new())),
+            pairs_end,
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
-            buffers: Slots::new(count as usize),
-            changed: Slots::new(count as usize),
+            buffers: Slots::new(title_slots as usize),
+            changed: Slots::new(title_slots as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
             marks,
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
-            tabled: (0..if sampler { 0 } else { count })
+            tabled: (0..title_slots)
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             placed: {
@@ -2450,7 +2691,9 @@ impl HostHeap {
                 }
                 spans
             },
-            spanned: Slots::new((count + extra) as usize),
+            // Title-indexed mark of which slots sit in `placed` spans; under
+            // VIEW_BLOCKS far title slots exceed the host title span.
+            spanned: Slots::new(title_slots.max(host_slots) as usize),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2461,6 +2704,15 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        // Capped heaps: shaders that miss a buffer view at a computed index
+        // read `null_buffer_view` / the UAV below it (last three slots stay null).
+        if !sampler && h.blocks.is_some() {
+            let null = victory_shader::emit::null_buffer_view();
+            if null + 1 < size {
+                h.null_raw_at(null);
+                h.null_raw_uav_at(null - 1);
+            }
+        }
         Some(h)
     }
 
@@ -2597,6 +2849,20 @@ impl HostHeap {
         self.marks.get(index).map(|write| write != 0)
     }
 
+    /// As [`HostHeap::dynamic`], settling in-flight submissions once or twice
+    /// when the ring has no run of `n` free slots. Cut list parts now release
+    /// their holdings when they land, so a second drain often frees a run that
+    /// the first wait missed.
+    pub(crate) fn dynamic_settled(&self, n: u32) -> Option<u32> {
+        self.dynamic(n).or_else(|| {
+            crate::host::settle_for_fence();
+            self.dynamic(n).or_else(|| {
+                crate::host::settle_for_fence();
+                self.dynamic(n)
+            })
+        })
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
@@ -2642,10 +2908,401 @@ impl HostHeap {
         Some(self.count + first as u32)
     }
 
+    /// Two consecutive slots (view heaps only) kept until [`Self::free_pair`]:
+    /// past the dynamic slots where the heap reserved a pairs region
+    /// (`crate::memory` host-copy views), else two dynamic slots.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pair(&self) -> Option<u32> {
+        if self.sampler {
+            return None;
+        }
+        {
+            let mut pairs = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = pairs.1.pop() {
+                return Some(index);
+            }
+            if pairs.0 + 2 <= self.pairs_end {
+                pairs.0 += 2;
+                return Some(pairs.0 - 2);
+            }
+        }
+        self.dynamic(2)
+    }
+
+    /// Gives back a pair [`Self::pair`] returned.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn free_pair(&self, index: u32) {
+        if index >= self.count + self.dynamic {
+            self.pairs.lock().unwrap_or_else(|e| e.into_inner()).1.push(index);
+        } else {
+            self.release_many(self.id(), &[(index, 2)]);
+        }
+    }
+
+    /// `n` consecutive slots from the reserved pairs region (held for the
+    /// heap's life, as `crate::memory`'s numbered-copy run), else from
+    /// dynamic. Unlike [`Self::pair`], does not reuse freed pair starts.
+    pub(crate) fn pair_run(&self, n: u32) -> Option<u32> {
+        if self.sampler || n == 0 {
+            return None;
+        }
+        {
+            let mut pairs = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
+            if pairs.0.saturating_add(n) <= self.pairs_end {
+                let first = pairs.0;
+                pairs.0 += n;
+                return Some(first);
+            }
+        }
+        self.dynamic(n)
+    }
+
+    /// Exclusive end of the reserved pairs region (test/diagnostics).
+    #[cfg(test)]
+    pub(crate) fn pairs_end(&self) -> u32 {
+        self.pairs_end
+    }
+
     /// The title slots this heap has host slots for; fewer than the title's
-    /// when the host caps its size.
+    /// when the host caps its size. With blocks, the host span for title
+    /// blocks (including the null block).
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// The title heap's own slot count.
+    pub(crate) fn title(&self) -> u32 {
+        self.title
+    }
+
+    /// Host slot of title slot `index`, if one is assigned.
+    pub(crate) fn slot(&self, index: u32) -> Option<u32> {
+        let Some(blocks) = &self.blocks else {
+            return (index < self.count).then_some(index);
+        };
+        if index >= self.title {
+            return None;
+        }
+        let map = blocks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let host = map.host[(index / BLOCK) as usize];
+        (host != NONE).then(|| host * BLOCK + index % BLOCK)
+    }
+
+    /// Under VIEW_BLOCKS, true if `slot` is still the host mapping for title
+    /// `index` (false if a concurrent vacate reassigned the block).
+    fn slot_still(&self, index: u32, slot: u32) -> bool {
+        !self.blocks.as_ref().is_some_and(|b| b.sparse) || self.slot(index) == Some(slot)
+    }
+
+    /// Wipe host blocks reclaimed as orphans and reacquire `map`.
+    /// `title_block` is only for the rate-limited warn line.
+    fn heal_orphan_blocks<'a>(
+        &self,
+        blocks: &'a Blocks,
+        mut map: std::sync::MutexGuard<'a, BlockMap>,
+        title_block: usize,
+    ) -> std::sync::MutexGuard<'a, BlockMap> {
+        let orphans = map.reclaim_orphans();
+        if orphans.is_empty() {
+            return map;
+        }
+        static ORPHAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let times = ORPHAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if times.is_power_of_two() {
+            tracing::warn!(
+                freed = orphans.len(),
+                times,
+                title_block,
+                "host view heap: reclaimed orphan taken blocks"
+            );
+        }
+        drop(map);
+        // Always clear `taken`/`wiping` even if wipe panics mid-loop.
+        struct FreeOrphans<'a> {
+            map: &'a Mutex<BlockMap>,
+            hosts: Vec<u32>,
+        }
+        impl Drop for FreeOrphans<'_> {
+            fn drop(&mut self) {
+                let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                for host in &self.hosts {
+                    let h = *host as usize;
+                    if let Some(taken) = map.taken.get_mut(h) {
+                        *taken = false;
+                    }
+                    if let Some(wiping) = map.wiping.get_mut(h) {
+                        *wiping = false;
+                    }
+                }
+            }
+        }
+        let _free = FreeOrphans {
+            map: &blocks.map,
+            hosts: orphans.clone(),
+        };
+        for host in orphans {
+            self.wipe_host_block(host);
+        }
+        drop(_free);
+        blocks.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Under BlockMap FULL: unmap the coldest title block so `want` can take
+    /// its host block. Prefers fewest live `made` keys, then fewest held
+    /// views — stolen titles read null until a later `place` remaps them,
+    /// which beats refusing the hot block entirely (black patches).
+    ///
+    /// Lock order: only `map` here (never `away` while holding `map`) so we
+    /// cannot deadlock with [`Self::texture_slot_gone`] (away → vacate → map).
+    fn steal_cold_block<'a>(
+        &self,
+        blocks: &'a Blocks,
+        mut map: std::sync::MutexGuard<'a, BlockMap>,
+        want: usize,
+    ) -> std::sync::MutexGuard<'a, BlockMap> {
+        let mut best: Option<(u32, u32, usize, u32)> = None;
+        for (tb, &host) in map.host.iter().enumerate() {
+            if host == NONE || tb == want {
+                continue;
+            }
+            if map.wiping.get(host as usize) == Some(&true) {
+                continue;
+            }
+            let views = map.views.get(tb).copied().unwrap_or(0);
+            let mut live = 0u32;
+            let title_first = tb as u32 * BLOCK;
+            let host_first = host * BLOCK;
+            for i in 0..BLOCK {
+                let index = title_first + i;
+                let (word, bit) = ((index / 64) as usize, 1u64 << (index % 64));
+                if map.held.get(word).is_none_or(|h| h & bit == 0) {
+                    continue;
+                }
+                let slot = host_first + i;
+                if self.made.get(slot).unwrap_or(0) != 0 {
+                    live = live.saturating_add(1);
+                }
+            }
+            let cand = (live, views, tb, host);
+            if best.is_none_or(|b| cand < b) {
+                best = Some(cand);
+                if live == 0 && views == 0 {
+                    break;
+                }
+            }
+        }
+        let Some((live, views, tb, host)) = best else {
+            return map;
+        };
+        static STEAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let times = STEAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if times.is_power_of_two() {
+            tracing::warn!(
+                times,
+                live,
+                views,
+                title_block = tb,
+                host,
+                want,
+                "host view heap: stole a cold title block under FULL"
+            );
+        }
+        blocks.write(tb, blocks.null);
+        map.host[tb] = NONE;
+        map.views[tb] = 0;
+        let title_first = tb as u32 * BLOCK;
+        for i in 0..BLOCK {
+            let index = title_first + i;
+            let (word, bit) = ((index / 64) as usize, 1u64 << (index % 64));
+            if let Some(h) = map.held.get_mut(word) {
+                *h &= !bit;
+            }
+        }
+        if let Some(wiping) = map.wiping.get_mut(host as usize) {
+            *wiping = true;
+        }
+        drop(map);
+        struct FreeTaken<'a> {
+            map: &'a Mutex<BlockMap>,
+            host: u32,
+        }
+        impl Drop for FreeTaken<'_> {
+            fn drop(&mut self) {
+                let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(taken) = map.taken.get_mut(self.host as usize) {
+                    *taken = false;
+                }
+                if let Some(wiping) = map.wiping.get_mut(self.host as usize) {
+                    *wiping = false;
+                }
+            }
+        }
+        let _free = FreeTaken {
+            map: &blocks.map,
+            host,
+        };
+        // Steal already cleared `held`; only wipe host slots that still show
+        // something (full 1024-slot wipe was the hot cost under FULL thrash).
+        self.wipe_host_block_live(host);
+        drop(_free);
+        blocks.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Host slot for title `index`, allocating a host block on first view.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn place(&self, index: u32, view: bool) -> Option<u32> {
+        let Some(blocks) = self.blocks.as_ref().filter(|b| b.sparse) else {
+            return self.slot(index);
+        };
+        if index >= self.title {
+            return None;
+        }
+        let mut map = blocks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let block = (index / BLOCK) as usize;
+        if map.host[block] == NONE {
+            if !view {
+                return None;
+            }
+            // Heal orphan `taken` bits (interrupted vacate) before allocate so
+            // capacity returns even when other host blocks are still free.
+            // Still FULL: steal the coldest mapped title block so the hot
+            // one can place (NVIDIA 1M / ~715 host blocks cannot hold the
+            // title's ~1.2M slots at once). A few steal+take rounds cover
+            // races where another thread claims the just-freed host block.
+            map = self.heal_orphan_blocks(blocks, map, block);
+            let host = match map.take(block) {
+                Some(host) => host,
+                None => {
+                    let mut got = None;
+                    for _ in 0..4 {
+                        map = self.steal_cold_block(blocks, map, block);
+                        map = self.heal_orphan_blocks(blocks, map, block);
+                        if let Some(host) = map.take(block) {
+                            got = Some(host);
+                            break;
+                        }
+                    }
+                    got?
+                }
+            };
+            blocks.write(block, host * BLOCK);
+        }
+        let (word, bit) = ((index / 64) as usize, 1u64 << (index % 64));
+        if view && map.held[word] & bit == 0 {
+            map.held[word] |= bit;
+            map.views[block] += 1;
+        }
+        Some(map.host[block] * BLOCK + index % BLOCK)
+    }
+
+    /// Title slot no longer holds a view; free its host block when empty.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn vacate(&self, index: u32) {
+        let Some(blocks) = self.blocks.as_ref().filter(|b| b.sparse) else {
+            return;
+        };
+        let freed = {
+            let mut map = blocks.map.lock().unwrap_or_else(|e| e.into_inner());
+            let block = (index / BLOCK) as usize;
+            let (word, bit) = ((index / 64) as usize, 1u64 << (index % 64));
+            if map.held.get(word).is_some_and(|h| h & bit != 0) {
+                map.held[word] &= !bit;
+                map.views[block] = map.views[block].saturating_sub(1);
+            }
+            let host = map.host[block];
+            if map.views[block] == 0 && host != NONE {
+                blocks.write(block, blocks.null);
+                map.host[block] = NONE;
+                // Keep `taken[host]` set until the wipe below finishes so
+                // another title block cannot recycle these host slots while
+                // we are still clearing their descriptors. Mark `wiping` so
+                // a concurrent `place` orphan heal cannot double-wipe the
+                // same host block mid-vacate.
+                if let Some(wiping) = map.wiping.get_mut(host as usize) {
+                    *wiping = true;
+                }
+                Some(host)
+            } else {
+                None
+            }
+        };
+        // #1779: wipe any host descriptors still set in a recycled block so
+        // the next title block that takes it starts null (per-slot vacate
+        // already cleared live views; this catches leftovers).
+        if let Some(host) = freed {
+            // Always release `taken`/`wiping` even if wipe panics mid-loop.
+            struct FreeTaken<'a> {
+                map: &'a Mutex<BlockMap>,
+                host: u32,
+            }
+            impl Drop for FreeTaken<'_> {
+                fn drop(&mut self) {
+                    let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(taken) = map.taken.get_mut(self.host as usize) {
+                        *taken = false;
+                    }
+                    if let Some(wiping) = map.wiping.get_mut(self.host as usize) {
+                        *wiping = false;
+                    }
+                }
+            }
+            let _free = FreeTaken {
+                map: &blocks.map,
+                host,
+            };
+            self.wipe_host_block(host);
+        }
+    }
+
+    /// Clear every descriptor in host block `host` (1 024 slots).
+    /// Includes `made == 0` slots that still hold a SHOW_AFTER / show_new_later
+    /// neutral stand-in + keep — skipping those left recycled blocks dirty.
+    fn wipe_host_block(&self, host: u32) {
+        let first = host * BLOCK;
+        for slot in first..first + BLOCK {
+            let _made = self.made.lock(slot);
+            self.unmake(slot);
+        }
+    }
+
+    /// Like [`Self::wipe_host_block`], but skips host slots that already show
+    /// nothing (no `made` key and no keep). Used by FULL-steal where `held` was
+    /// cleared and most of the block is already null.
+    fn wipe_host_block_live(&self, host: u32) {
+        let first = host * BLOCK;
+        for slot in first..first + BLOCK {
+            if self.made.get(slot).unwrap_or(0) == 0 && self.kept_in(slot).is_none() {
+                continue;
+            }
+            let _made = self.made.lock(slot);
+            self.unmake(slot);
+        }
+    }
+
+    /// Host slot of `first` if title slots `[first, last]` lie in one run.
+    pub(crate) fn run(&self, first: u32, last: u32) -> Option<u32> {
+        let at = self.slot(first)?;
+        let Some(blocks) = self.blocks.as_ref().filter(|b| b.sparse) else {
+            return (self.slot(last)? >= at).then_some(at);
+        };
+        if last < first || last >= self.title {
+            return None;
+        }
+        let map = blocks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let (from, to) = ((first / BLOCK) as usize, (last / BLOCK) as usize);
+        (from..=to)
+            .all(|b| map.host[from] != NONE && map.host[b] == map.host[from] + (b - from) as u32)
+            .then_some(at)
+    }
+
+    /// View-block table buffer for root SRV [`SLOT_VIEW_BLOCKS`].
+    pub(crate) fn blocks_buffer(&self) -> Option<&ID3D12Resource> {
+        self.blocks.as_ref().map(|b| &b.table.0)
+    }
+
+    /// GPU address of the view-block table.
+    pub(crate) fn blocks_gpu(&self) -> Option<u64> {
+        self.blocks.as_ref().map(|b| b.table.1)
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -2978,9 +3635,12 @@ impl HostHeap {
     /// it views), so bringing that texture up to date takes no memory of
     /// the card.
     pub(crate) fn texture_slot_made_from(&self, index: u32, handle: u64) -> bool {
-        if index >= self.count {
+        if index >= self.title.max(self.count) {
             return false;
         }
+        let Some(slot) = self.slot(index) else {
+            return false;
+        };
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -2992,11 +3652,11 @@ impl HostHeap {
         // slot is null and keeps nothing). The host copy of such a
         // texture is held by no slot, may have been let go, and would be
         // made anew here, with the card full.
-        if key == 0 || self.made.get(index) != Some(key) {
+        if key == 0 || self.made.get(slot) != Some(key) {
             return false;
         }
-        let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        let _made = self.made.lock(slot);
+        self.slot_still(index, slot) && self.made.get(slot) == Some(key) && self.kept_in(slot).is_some()
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -3086,13 +3746,21 @@ impl HostHeap {
         if starts.is_empty() {
             return 0;
         }
-        let slots: Vec<u32> = {
+        // `slots_at` returns title indices (same as `note_buffer` / stale);
+        // under VIEW_BLOCKS remap them to host slots before touching `made`.
+        let titles: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         let mut remade = 0;
-        for slot in slots {
+        for title in titles {
+            let Some(slot) = self.slot(title) else {
+                continue;
+            };
             let _made = self.made.lock(slot);
+            if !self.slot_still(title, slot) {
+                continue;
+            }
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
                 continue;
             };
@@ -3120,13 +3788,36 @@ impl HostHeap {
     /// away `AWAY_MS` after it was first found away
     /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
+        // 12 GB limited hosts hit BlockMap FULL within a minute: vacate streamed
+        // textures sooner so cold blocks free before steal is needed.
         const AWAY_MS: u64 = 3000;
+        const AWAY_MS_LIMITED: u64 = 500;
         static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let wait = *WAIT.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
+            let default = if crate::residency::limited_host_ram()
+                && std::env::var("VICTORY_VRAM_BUDGET_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .is_some_and(|mb| mb >= 11_264)
+            {
+                AWAY_MS_LIMITED
+            } else {
+                AWAY_MS
+            };
+            std::env::var("VICTORY_TEXTURE_AWAY_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(default)
         });
-        let _made = self.made.lock(index);
-        let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
+        let Some(slot) = self.slot(index) else {
+            return false;
+        };
+        let _made = self.made.lock(slot);
+        // Concurrent vacate may have reassigned this host block (#2650).
+        if !self.slot_still(index, slot) {
+            return false;
+        }
+        let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
             return false;
         };
         let now = crate::host::now_ms();
@@ -3144,16 +3835,25 @@ impl HostHeap {
                 }
             }
         }
-        self.unmake(index);
+        self.unmake(slot);
+        // Free the sparse host block when this was its last live view.
+        drop(_made);
+        self.vacate(index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
-    /// Whether host slot `index` shows the placed texture the title's record
+    /// Whether title slot `index` shows the placed texture the title's record
     /// at `handle` views, by an earlier view of it.
     pub(crate) fn texture_slot_shows_other(&self, index: u32, handle: u64) -> bool {
         let key = record_key(handle);
-        let Some(shown) = self.made.get(index) else {
+        let Some(slot) = self.slot(index) else {
+            return false;
+        };
+        if !self.slot_still(index, slot) {
+            return false;
+        }
+        let Some(shown) = self.made.get(slot) else {
             return false;
         };
         if key == 0 || shown == 0 || shown == key {
@@ -3189,9 +3889,19 @@ impl HostHeap {
         let (true, Some(view)) = (key != 0, view) else {
             return false;
         };
+        // No host block yet (BlockMap full / mid-wipe): still schedule the
+        // Flip so a later pass can promote once capacity returns; VIEW_BLOCKS
+        // reads null until then (same look as neutral for unbound titles).
+        let Some(slot) = self.place(index, true) else {
+            return true;
+        };
         let stale = {
-            let _made = self.made.lock(index);
-            let Some(shown) = self.made.get(index) else {
+            let _made = self.made.lock(slot);
+            if !self.slot_still(index, slot) {
+                // Mapping vacated under us — queue Flip for a fresh place.
+                return true;
+            }
+            let Some(shown) = self.made.get(slot) else {
                 return false;
             };
             if shown == key {
@@ -3207,13 +3917,13 @@ impl HostHeap {
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
-                self.quick_is(index, 0);
-                self.made.set(index, 0);
-                let kept = neutral_for(&view, self.at(index));
-                self.put(index);
-                self.clear_twin(index);
+                self.quick_is(slot, 0);
+                self.made.set(slot, 0);
+                let kept = neutral_for(&view, self.at(slot));
+                self.put(slot);
+                self.clear_twin(slot);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
-                self.keep(index, kept);
+                self.keep(slot, kept);
             }
             stale
         };
@@ -3241,7 +3951,7 @@ impl HostHeap {
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
         if show_after()
             && !crate::texture::BAKING.get()
-            && index < self.count
+            && index < self.title.max(self.count)
             && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
@@ -3350,7 +4060,7 @@ impl HostHeap {
     /// [`HostHeap::publish_uploaded_slot`] exposes the real descriptor and
     /// updates `Spans`/stride tracking once the GPU copy finishes.
     pub(crate) fn prepare_bake_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
-        if index >= self.count {
+        if index >= self.title.max(self.count) {
             return None;
         }
         let key = record_key(handle);
@@ -3362,12 +4072,18 @@ impl HostHeap {
     /// bake upload has completed on the GPU, updating `Spans`/stride tracking
     /// without re-queuing the slot in `TextureQueue`.
     pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64) -> bool {
-        if index >= self.count || key == 0 {
+        if index >= self.title.max(self.count) || key == 0 {
             return false;
         }
+        let Some(slot) = self.place(index, true) else {
+            return false;
+        };
         let (published, stale) = {
-            let _made = self.made.lock(index);
-            if self.made.get(index) == Some(key) {
+            let _made = self.made.lock(slot);
+            if !self.slot_still(index, slot) {
+                return false;
+            }
+            if self.made.get(slot) == Some(key) {
                 return false;
             }
             if record_key(handle) != key {
@@ -3377,12 +4093,12 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
-                self.put(index);
-                self.quick_is(index, 0);
-                self.clear_twin(index);
-                self.made.set(index, key);
-                self.keep(index, kept);
+            if let Some(kept) = make(&view, self.at(slot)) {
+                self.put(slot);
+                self.quick_is(slot, 0);
+                self.clear_twin(slot);
+                self.made.set(slot, key);
+                self.keep(slot, kept);
                 (true, stale)
             } else {
                 (false, stale)
@@ -3419,9 +4135,23 @@ impl HostHeap {
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
+        // Transient VIEW_BLOCKS failures (no host block / vacated mid-flip):
+        // put the Flip back so the next pass can leave neutral once capacity
+        // or a fresh mapping returns (#2650).
+        let mut retry = Vec::new();
         for f in ready {
-            let _made = self.made.lock(f.index);
-            let Some(shown) = self.made.get(f.index) else {
+            // Flip.index is the title slot; `made` / descriptors use the host slot.
+            let Some(slot) = self.slot(f.index).or_else(|| self.place(f.index, true)) else {
+                retry.push(f);
+                continue;
+            };
+            let _made = self.made.lock(slot);
+            if !self.slot_still(f.index, slot) {
+                drop(_made);
+                retry.push(f);
+                continue;
+            }
+            let Some(shown) = self.made.get(slot) else {
                 continue;
             };
             if shown == f.key {
@@ -3447,15 +4177,15 @@ impl HostHeap {
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            if let Some(kept) = make(&view, self.at(slot)) {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
-                self.put(f.index);
+                self.put(slot);
                 #[cfg(feature = "diagnostics")]
                 let was = shown;
-                self.quick_is(f.index, 0);
-                self.made.set(f.index, f.key);
-                self.keep(f.index, kept);
+                self.quick_is(slot, 0);
+                self.made.set(slot, f.key);
+                self.keep(slot, kept);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3477,7 +4207,23 @@ impl HostHeap {
                 } else {
                     flipped += 1;
                 }
+            } else {
+                // Host copy / descriptor not ready yet — keep the Flip so a
+                // later pass can leave SHOW_AFTER neutral once make succeeds.
+                drop(_made);
+                retry.push(f);
             }
+        }
+        if !retry.is_empty() {
+            {
+                let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                for f in &retry {
+                    if f.late.is_some() {
+                        pending.insert((f.heap, f.index, f.key));
+                    }
+                }
+            }
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend(retry);
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
         flipped + late_flipped
@@ -3494,18 +4240,18 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
+    /// Also clears SHOW_AFTER neutrals that leave `made == 0` with a keep.
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
-        let Some(key) = self.made.get(index) else {
-            return;
-        };
+        let key = self.made.get(index).unwrap_or(0);
         self.made.set(index, 0);
-        if key == 0 {
-            return;
-        }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
+        if key != 0 {
+            match view_at(key as u32, (key >> 32) as u32) {
+                Some(view) => null_for(&view, self.at(index)),
+                None => null_view(self.at(index)),
+            }
+        } else {
+            null_view(self.at(index));
         }
         self.put(index);
         self.clear_twin(index);
@@ -3517,13 +4263,30 @@ impl HostHeap {
     /// what they were made from then, become null. None of their locks is
     /// held here; one made from another record meanwhile is left as it is.
     fn unmake_stale(&self, index: u32, stale: Vec<(u32, u64)>) {
-        for (slot, key) in stale {
-            if slot == index || key == 0 {
+        for (title, key) in stale {
+            if title == index || key == 0 {
                 continue;
             }
-            let _made = self.made.lock(slot);
-            if self.made.get(slot) == Some(key) {
-                self.unmake(slot);
+            // `made` is keyed by host slot when VIEW_BLOCKS remaps.
+            let Some(slot) = self.slot(title) else {
+                continue;
+            };
+            let matched = {
+                let _made = self.made.lock(slot);
+                // Do not unmake a recycled host block that no longer maps
+                // this title (#2650).
+                if self.slot_still(title, slot) && self.made.get(slot) == Some(key) {
+                    self.unmake(slot);
+                    true
+                } else {
+                    false
+                }
+            };
+            // Drop the host block bookkeeping too: without `vacate`, sparse
+            // VIEW_BLOCKS heaps keep `views`/`taken` pinned and eventually
+            // refuse new title blocks ("a further title block gets none").
+            if matched {
+                self.vacate(title);
             }
         }
     }
@@ -3806,7 +4569,17 @@ impl HostHeap {
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
                     // them comes by here before it makes the slot.)
-                    stale.into_iter().map(|slot| (slot, self.made.get(slot).unwrap_or(0))).collect()
+                    // Keys in `made` are host slots under VIEW_BLOCKS.
+                    stale
+                        .into_iter()
+                        .map(|title| {
+                            let key = self
+                                .slot(title)
+                                .and_then(|h| self.made.get(h))
+                                .unwrap_or(0);
+                            (title, key)
+                        })
+                        .collect()
                 }
                 None => {
                     placed.forget(index);
@@ -3835,14 +4608,24 @@ impl HostHeap {
             }
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
-        self.write_stride(index, stride.unwrap_or(0) | kind);
+        // Stride table is indexed by host slot (shaders remap via VIEW_BLOCKS).
+        // Never fall back to the title index under blocks — that would write
+        // into an unrelated host entry (or past the mirrored title span).
+        if let Some(stride_at) = self.slot(index) {
+            self.write_stride(stride_at, stride.unwrap_or(0) | kind);
+        } else if self.blocks.is_none() {
+            self.write_stride(index, stride.unwrap_or(0) | kind);
+        }
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
         } else {
             self.buffers.remove(index)
         };
-        if was {
+        // Buffer pass (`mirror_for_pass`) already folds the slot into this
+        // frame's copy work — re-marking `changed` made the next pass re-look
+        // at every such slot for nothing (mandy/ReVIctory: fxceless #1043).
+        if was && !IN_BUFFER_PASS.get() {
             self.changed.put(index);
         }
         stale
@@ -4427,10 +5210,12 @@ impl HostHeap {
     /// that changed.
     pub(crate) fn copied_begin(&self, step: usize) -> Copied<'_> {
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        if copied.is_empty() {
-            // Nothing there: a slot never looked at that holds nothing is
-            // as it was.
-            copied.resize(self.count as usize * step, 0);
+        // Under VIEW_BLOCKS the title heap is larger than the host title
+        // span (`count`); byte-copy sync walks `title()` indices, so the
+        // last-seen buffer must cover them or far slots never look "new".
+        let need = self.title.max(self.count) as usize * step;
+        if copied.len() < need {
+            copied.resize(need, 0);
         }
         let (at, len) = (copied.as_mut_ptr(), copied.len());
         Copied { at, len, step, _held: copied }
@@ -4490,6 +5275,64 @@ impl HostHeap {
         self.mirror_inner(index, handle, for_draw, None)
     }
 
+    /// Every slot of a sampler heap against the title's records
+    /// (`records`: the heap's bytes as just read, `step` bytes a record). A
+    /// slot that does not show the sampler its record names is made from it;
+    /// how many were.
+    ///
+    /// A sampler gets into its host slot when the title's call writes the
+    /// record ([`Self::mirror`]) or, in a placed heap, when the page it was
+    /// copied into as bytes is found written (`sync_heaps`). One that both
+    /// missed went on as the point stand-in ([`null_sampler`]) for the rest
+    /// of the run, and a table of colours read through a point sampler
+    /// comes out in bands: the posterized picture of some runs and not of
+    /// others (the upstream note at `null_sampler`). The heap is small, so
+    /// all of it is looked at. Ported from ProjectLeonida/mandy
+    /// (`LEONIDA_SAMPLERS_AGAIN` → opt-in `VICTORY_SAMPLERS_AGAIN=1`).
+    pub(crate) fn samplers_again(&self, start: u64, step: u64, records: &[u8]) -> u32 {
+        if !self.sampler || step < 12 {
+            return 0;
+        }
+        let mut made = 0;
+        for index in 0..self.count {
+            let at = index as usize * step as usize;
+            let Some(words) = records.get(at..at + 12) else {
+                break;
+            };
+            let word = |n: usize| {
+                u32::from_le_bytes([
+                    words[4 * n],
+                    words[4 * n + 1],
+                    words[4 * n + 2],
+                    words[4 * n + 3],
+                ])
+            };
+            if word(0) != VIEW_TAG {
+                continue;
+            }
+            let key = u64::from(word(2)) << 32 | u64::from(word(1));
+            if self.made.get(index) == Some(key) {
+                continue;
+            }
+            // (`mirror` reads the record in place: it was read a moment ago.)
+            self.mirror(index, start + u64::from(index) * step, false);
+            made += u32::from(self.made.get(index) == Some(key));
+        }
+        made
+    }
+
+    /// [`HostHeap::mirror`] from the heap buffer pass itself. The pass takes
+    /// in the copy of every slot it makes, so the slot is not marked for the
+    /// next pass again ([`HostHeap::buffer_changes`]). Ported from mandy
+    /// (leonida) / ReVIctory (fxceless #1043): without this the next pass
+    /// re-scanned thousands of slots for nothing.
+    pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
+        let was = IN_BUFFER_PASS.replace(true);
+        let view = self.mirror(index, handle, true);
+        IN_BUFFER_PASS.set(was);
+        view
+    }
+
     /// As [`HostHeap::mirror`], buffering [`TextureQueue`] `WRITE` updates into
     /// `batch` to reduce lock contention across bulk descriptor loops.
     pub(crate) fn mirror_batched(
@@ -4509,50 +5352,69 @@ impl HostHeap {
         for_draw: bool,
         batch: Option<&mut QueueBatch>,
     ) -> Option<View> {
-        if index >= self.count {
-            // Diagnostic (NVIDIA heap cap): the highest title slot past the
-            // host heap seen so far.
-            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
-                tracing::warn!(
-                    index,
-                    count = self.count,
-                    for_draw,
-                    "title slot past the host heap"
-                );
-            }
-            return None;
-        }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // Title index → host slot (allocates a block on first live view).
+        let Some(slot) = self.place(index, view.is_some()) else {
+            if view.is_some() {
+                static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let writes = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if writes.is_power_of_two() {
+                    tracing::warn!(
+                        index,
+                        count = self.count,
+                        title = self.title,
+                        for_draw,
+                        writes,
+                        "a title view without a host slot: shaders indexing the heap read nothing there"
+                    );
+                }
+            }
+            return None;
+        };
         // Made from this record, and nothing has changed it: most of the
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
         // the first scene, profile cpu-1).
         if tag == VIEW_TAG
             && quick_mirror()
-            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
-            && let Some(view) = view_at(i, generation)
+            && self.slot_still(index, slot)
+            && self.quick.get(slot as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            && let Some(view) = view
         {
             return Some(view);
         }
-        let held = self.made.lock(index);
-        let shown = self.made.get(index).unwrap_or(0);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let held = self.made.lock(slot);
+        // Concurrent vacate may free this host block after `place` returned
+        // (#2650 review): do not write descriptors into a reassigned block.
+        if !self.slot_still(index, slot) {
+            drop(held);
+            return None;
+        }
+        let shown = self.made.get(slot).unwrap_or(0);
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if shown != 0 {
-                self.quick_is(index, 0);
-                self.made.set(index, 0);
-                self.make_null(index);
+                self.quick_is(slot, 0);
+                self.made.set(slot, 0);
+                self.make_null(slot);
                 let _ = self.note_buffer_inner(index, None, false, batch);
-            } else if for_draw {
-                // Left for later and stale since: out of the sets and the stride table.
-                let _ = self.note_buffer_inner(index, None, false, batch);
+            } else {
+                // SHOW_AFTER / show_new_later leave made==0 with a live
+                // neutral descriptor + keep; clear them so VIEW_BLOCKS does
+                // not keep remapping this title index onto a gray stand-in
+                // when the title block stays mapped for other live views.
+                self.unmake(slot);
+                if for_draw {
+                    let _ = self.note_buffer_inner(index, None, false, batch);
+                }
             }
+            drop(held);
+            self.vacate(index);
             return None;
         };
         if shown != key {
@@ -4627,12 +5489,12 @@ impl HostHeap {
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
-                    self.quick_is(index, 0);
-                    self.made.set(index, 0);
-                    let kept = neutral_for(&view, self.at(index));
-                    self.put(index);
-                    self.clear_twin(index);
-                    self.keep(index, kept);
+                    self.quick_is(slot, 0);
+                    self.made.set(slot, 0);
+                    let kept = neutral_for(&view, self.at(slot));
+                    self.put(slot);
+                    self.clear_twin(slot);
+                    self.keep(slot, kept);
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
@@ -4646,22 +5508,22 @@ impl HostHeap {
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
-            self.quick_is(index, 0);
-            self.made.set(index, if later { 0 } else { key });
+            self.quick_is(slot, 0);
+            self.made.set(slot, if later { 0 } else { key });
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned(&view, self.at(slot), self.twin(slot))
             };
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
+                null_for(&view, self.at(slot));
             }
             if kept.is_some() || !self.sampler {
-                self.put(index);
+                self.put(slot);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
-            self.quick_is(index, if later { 0 } else { key });
+            self.twin_made(slot, kept.is_some() && twinned(&view));
+            self.keep(slot, kept.flatten());
+            self.quick_is(slot, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
@@ -4670,8 +5532,12 @@ impl HostHeap {
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
     /// would find before it did nothing for one that holds no view.
+    /// SHOW_AFTER neutrals leave `made == 0` with a keep — those still need
+    /// a mirror pass to clear under VIEW_BLOCKS.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
-        self.made.get(index).unwrap_or(0) == 0
+        self.slot(index).is_none_or(|slot| {
+            self.made.get(slot).unwrap_or(0) == 0 && self.kept_in(slot).is_none()
+        })
     }
 
     /// Slot `index` is made from record `key` and stays so (0: not). Under
@@ -7654,18 +8520,202 @@ mod tests {
     }
 
     #[test]
+    fn capped_blocks_place_far_title_slots_and_run_contiguous() {
+        let Some(heap) = HostHeap::new(false, PORTABLE_VIEWS + 250_000) else {
+            return; // no host GPU
+        };
+        if heap.blocks_gpu().is_none() {
+            return; // uncapped host (AMD): linear layout
+        }
+        let a = PORTABLE_VIEWS + 10;
+        let b = a + 3;
+        let ha = heap.place(a, true).expect("far title slot");
+        let hb = heap.place(b, true).expect("neighbour in same block");
+        assert_eq!(ha / BLOCK, hb / BLOCK, "same title block shares a host block");
+        assert_eq!(hb - ha, b - a);
+        assert_eq!(heap.run(a, b), Some(ha));
+        // Cross a block boundary without placing the next block → no run.
+        let next_block = (a / BLOCK + 1) * BLOCK;
+        assert!(heap.run(a, next_block).is_none());
+        heap.vacate(a);
+        heap.vacate(b);
+        // After vacate the host block is free again for another title block.
+        let c = next_block + 7;
+        assert!(heap.place(c, true).is_some(), "vacated host block must be reusable");
+        heap.vacate(c);
+    }
+
+    #[test]
+    fn capped_blocks_reclaim_orphan_taken_before_refusing() {
+        let mut map = BlockMap {
+            host: vec![NONE; 4],
+            taken: vec![true; 4],
+            wiping: vec![false; 4],
+            views: vec![0; 4],
+            held: vec![],
+            peak: 4,
+        };
+        // Every host block looks taken, but no title block points at them.
+        let orphans = map.reclaim_orphans();
+        assert_eq!(orphans, vec![0, 1, 2, 3]);
+        // Claimed for wipe: still taken, marked wiping, invisible to a second heal.
+        assert!(map.taken.iter().all(|&t| t));
+        assert!(map.wiping.iter().all(|&w| w));
+        assert!(map.reclaim_orphans().is_empty());
+        for h in orphans {
+            map.taken[h as usize] = false;
+            map.wiping[h as usize] = false;
+        }
+        assert_eq!(map.take(2), Some(0));
+        assert_eq!(map.host[2], 0);
+    }
+
+    #[test]
+    fn capped_blocks_steal_cold_under_full() {
+        let Some(heap) = HostHeap::new(false, PORTABLE_VIEWS + 250_000) else {
+            return; // no host GPU
+        };
+        if heap.blocks_gpu().is_none() {
+            return; // uncapped host (AMD): linear layout
+        }
+        let (room, _, _) = capped_layout(PORTABLE_VIEWS);
+        let host_blocks = (room / BLOCK).saturating_sub(1);
+        assert!(host_blocks > 8, "expected sparse NVIDIA layout");
+        for i in 0..host_blocks {
+            let title = i * BLOCK;
+            assert!(
+                heap.place(title, true).is_some(),
+                "fill host block {i} of {host_blocks}"
+            );
+        }
+        // Every host block taken: a further title block must steal a cold one.
+        let far = (host_blocks + 40) * BLOCK;
+        assert!(far < heap.title(), "far title still inside title span");
+        assert!(
+            heap.place(far, true).is_some(),
+            "FULL place must steal a cold title block"
+        );
+        assert_eq!(heap.slot(far).map(|s| s / BLOCK), heap.place(far, false).map(|s| s / BLOCK));
+    }
+
+    #[test]
+    fn reclaim_orphans_skips_vacate_wiping_blocks() {
+        // Mid-vacate: taken + wiping, host cleared — must not be double-healed.
+        let mut map = BlockMap {
+            host: vec![NONE; 2],
+            taken: vec![true, true],
+            wiping: vec![true, false],
+            views: vec![0; 2],
+            held: vec![],
+            peak: 2,
+        };
+        assert_eq!(map.reclaim_orphans(), vec![1]);
+        assert!(map.wiping[0] && map.wiping[1]);
+        assert!(map.reclaim_orphans().is_empty());
+    }
+
+    #[test]
+    fn capped_heap_default_keeps_full_dynamic_and_more_title_slots() {
+        let null = PORTABLE_VIEWS - 1;
+        assert_eq!(capped_dynamic(null), DYNAMIC);
+        assert_eq!(
+            null.saturating_sub(DYNAMIC),
+            737_855,
+            "linear carve-out when blocks are off"
+        );
+        let (room, dynamic, pairs) = capped_layout(PORTABLE_VIEWS);
+        assert_eq!(dynamic, DYNAMIC);
+        assert_eq!(pairs, CAPPED_PAIRS);
+        assert_eq!(room + dynamic + pairs, PORTABLE_VIEWS - 3);
+        let Some(heap) = HostHeap::new(false, PORTABLE_VIEWS + 250_000) else {
+            return; // no host GPU
+        };
+        assert_eq!(heap.dynamic, DYNAMIC);
+        assert_eq!(heap.title(), PORTABLE_VIEWS + 250_000);
+        if heap.blocks_gpu().is_some() {
+            // Block layout: host title span is a multiple of BLOCK (null block included).
+            assert_eq!(heap.count() % BLOCK, 0);
+            assert!(heap.count() + heap.dynamic <= PORTABLE_VIEWS);
+            let first = heap.dynamic(DYNAMIC).expect("full dynamic range");
+            assert_eq!(first, heap.count());
+            heap.release_many(heap.id(), &[(first, DYNAMIC)]);
+            // A title slot past the old linear cut still gets a host slot.
+            let far = PORTABLE_VIEWS + 1000;
+            assert!(heap.place(far, true).is_some());
+        } else {
+            assert_eq!(heap.count() + heap.dynamic, null);
+            assert_eq!(heap.count(), 737_855);
+            let first = heap.dynamic(DYNAMIC).expect("full dynamic range");
+            assert_eq!(first, heap.count());
+            heap.release_many(heap.id(), &[(first, DYNAMIC)]);
+        }
+    }
+
+    #[test]
+    fn copied_begin_covers_the_title_heap_under_blocks() {
+        let Some(heap) = HostHeap::new(false, PORTABLE_VIEWS + 250_000) else {
+            return; // no host GPU
+        };
+        if heap.blocks_gpu().is_none() {
+            return; // uncapped: count == title span mirrored linearly
+        }
+        assert!(heap.title() > heap.count());
+        let copied = heap.copied_begin(32);
+        assert!(
+            copied.len >= heap.title() as usize * 32,
+            "last-seen records must cover title slots past the host title span"
+        );
+    }
+
+    #[test]
+    fn capped_heap_keeps_dynamic_slots_pairs_and_null_views() {
+        assert_eq!(capped_layout(PORTABLE_VIEWS), (721_469, DYNAMIC, CAPPED_PAIRS));
+        assert_eq!(capped_layout(1 << 16), (24_577, 32_766, 8_190));
+        assert_eq!(capped_layout(2), (0, 0, 0));
+        let Some(heap) = HostHeap::new(false, PORTABLE_VIEWS + 250_000) else {
+            return; // no host GPU
+        };
+        if heap.blocks_gpu().is_none() {
+            return; // uncapped host (AMD): linear layout, no pairs carve-out
+        }
+        let views = victory_shader::emit::heap_views();
+        let first_dynamic = heap.count();
+        assert_eq!(heap.dynamic(DYNAMIC), Some(first_dynamic));
+        assert_eq!(heap.dynamic(1), None);
+        // Pairs past dynamic, below the null views.
+        let pairs_start = first_dynamic + DYNAMIC;
+        assert_eq!(heap.pairs_end(), views - 3);
+        assert!(heap.pairs_end() >= pairs_start + CAPPED_PAIRS);
+        let run = heap.pair_run(4096).expect("memory copy run from pairs");
+        assert_eq!(run, pairs_start);
+        let pair = heap.pair().expect("pair after the copy run");
+        assert_eq!(pair, pairs_start + 4096);
+        heap.free_pair(pair);
+        assert_eq!(heap.pair(), Some(pair));
+        heap.release_many(heap.id(), &[(first_dynamic, DYNAMIC)]);
+        // After dynamic is free again, pair() still prefers the pairs region
+        // (reuse stack / bump) over burning dynamic.
+        assert!(heap.pair().unwrap() >= pairs_start);
+        // Null buffer views sit where shaders read them.
+        let null = victory_shader::emit::null_buffer_view();
+        assert_eq!(null, views - 2);
+        assert!(null > heap.pairs_end());
+    }
+
+    #[test]
     fn dynamic_slots_are_held_until_released() {
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };
+        let base = heap.count();
         let a = heap.dynamic(heap.dynamic - 100).unwrap();
         let b = heap.dynamic(60).unwrap();
-        assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
+        assert_eq!((a, b), (base, base + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
         heap.release_many(heap.id(), &[(a, 50)]);
-        assert_eq!(heap.dynamic(50), Some(4));
-        assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+        assert_eq!(heap.dynamic(50), Some(base));
+        assert_eq!(heap.dynamic(40), Some(base + heap.dynamic - 40));
     }
 
     #[test]
@@ -7692,11 +8742,12 @@ mod tests {
             eprintln!("no host descriptor heap; skipped");
             return;
         };
+        let base = heap.count();
         let first = heap.dynamic(1).unwrap();
         let left = heap.dynamic(2).unwrap();
         let right = heap.dynamic(2).unwrap();
         let rest = heap.dynamic(heap.dynamic - 5).unwrap();
-        assert_eq!((first, left, right, rest), (4, 5, 7, 9));
+        assert_eq!((first, left, right, rest), (base, base + 1, base + 3, base + 5));
 
         // Reallocating the left half puts the cursor back in the middle.
         heap.release_many(heap.id(), &[(left, 2)]);

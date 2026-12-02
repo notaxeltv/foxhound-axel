@@ -96,7 +96,28 @@ impl TableGroup {
         Some(&self.entries[self.by_descriptor[i].1])
     }
 
-    fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
+    fn needs_snapshot(
+        &self,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        table: u64,
+    ) -> bool {
+        // Sparse block heaps remap title → host slots: tables must be made
+        // afresh (or relocated via `run`) so shaders never see title offsets.
+        if host.blocks_gpu().is_some() {
+            let index_at = |dword: u32| {
+                table
+                    .checked_add(u64::from(dword) * 4)
+                    .and_then(|end| heap.index(end))
+            };
+            if let (Some(first), Some(last)) = (index_at(0), index_at(self.max_dword)) {
+                if host.run(first, last).is_some() {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let host_count = host.count();
         let index_at = |dword: u32| {
             table
                 .checked_add(u64::from(dword) * 4)
@@ -560,9 +581,10 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
-    /// Tables made afresh in this list: (table, slot count, contents) → first
-    /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Tables made afresh in this list: (table, first used entry, slot count,
+    /// contents) → virtual slot 0 (`dynamic_first - start`), so entry `k` lies
+    /// at `base + k`. Only the used `[start, start+n)` range is reserved.
+    fresh_tables: std::collections::HashMap<(u64, u32, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -622,6 +644,34 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
+    }
+
+    /// Takes the dynamic-slot holdings of this recording so a cut can put
+    /// them on the closed host list that still names them. The continuing
+    /// part allocates its own tables; sharing the same slot indices would
+    /// keep them held until the last part finished, including across waits
+    /// for memory values between parts ("no free dynamic descriptor slots"
+    /// while earlier parts had already run).
+    pub(crate) fn take_tables(&mut self) -> Self {
+        let mut out = Self::default();
+        out.dynamic = std::mem::take(&mut self.dynamic);
+        out.fresh_tables = std::mem::take(&mut self.fresh_tables);
+        out.root_srv_slots = std::mem::take(&mut self.root_srv_slots);
+        out.root_uav_slots = std::mem::take(&mut self.root_uav_slots);
+        out.recording = std::mem::replace(&mut self.recording, 0);
+        out
+    }
+
+    /// How many dynamic slot ranges this state still holds (tests).
+    #[cfg(test)]
+    pub(crate) fn dynamic_ranges(&self) -> usize {
+        self.dynamic.len()
+    }
+
+    /// Records a fake dynamic range for [`take_tables`] tests (no host heap).
+    #[cfg(test)]
+    pub(crate) fn push_dynamic_for_test(&mut self, heap: usize, id: u64, first: u32, n: u32) {
+        self.dynamic.push((heap, id, first, n));
     }
 }
 
@@ -1302,12 +1352,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let view = host.mirror_for_pass(index, heap.handle(index)?)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
         #[cfg(feature = "diagnostics")]
-        if host.shows(index, &shadow.buffer) == Some(false) {
+        if let Some(host_slot) = host.slot(index)
+            && host.shows(host_slot, &shadow.buffer) == Some(false)
+        {
+            // `shows`/`kept_in` are keyed by host slot under VIEW_BLOCKS.
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
@@ -1726,9 +1779,9 @@ impl State {
     /// The pipeline, the root signatures and the heaps are set by the next
     /// draw or dispatch (`bind`, which is told here that the host list has
     /// none); root arguments, vertex and index buffers are set by every
-    /// draw anyway. The dynamic descriptor slots and the tables made in
-    /// them stay: the parts before the cut have not run yet, and they are
-    /// given back when the title's list is reset.
+    /// draw anyway. The dynamic descriptor slots of the closed part are
+    /// taken first ([`State::take_tables`]) and released when that part's
+    /// submission has run; this continuing state makes new tables.
     /// shortcut: the render target views are made again from the handles'
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
@@ -1768,7 +1821,23 @@ impl State {
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
             (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
-                Some(heap) => (handle - heap.start) as u32,
+                Some(heap) => {
+                    let title = (handle - heap.start) as u32;
+                    // Block heaps: title byte offset ≠ host slot; remap the
+                    // table's first entry when it already has a host block.
+                    // Never fall through to the title offset — that indexes
+                    // past / into the wrong host region under VIEW_BLOCKS.
+                    // Do not `place(..., true)` here: that would pin a host
+                    // block with no real view and leak BlockMap capacity.
+                    if let Some(host) = heap.host().filter(|h| h.blocks_gpu().is_some()) {
+                        let first = title / 32;
+                        if let Some(at) = host.slot(first) {
+                            return at * 32;
+                        }
+                        return victory_shader::emit::null_buffer_view().saturating_mul(32);
+                    }
+                    title
+                }
                 None => {
                     once!(
                         handle = format_args!("{handle:#x}"),
@@ -2236,6 +2305,22 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_VIEW_BLOCKS {
+                        // Ours: title→host block map on capped NVIDIA heaps.
+                        match self.heap_view_blocks(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader remaps view blocks without a view heap set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2399,10 +2484,7 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1)
-            }) else {
+            let Some(index) = host.dynamic_settled(1) else {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
@@ -2475,10 +2557,7 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1)
-            }) else {
+            let Some(index) = host.dynamic_settled(1) else {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
@@ -2606,6 +2685,24 @@ impl State {
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    fn heap_view_blocks(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.blocks_gpu()?;
+        // Tag bit 4 (distinct from strides `| 1` / `| 2`).
+        if list.first_use(gpu as usize | 4)
+            && let Some(buffer) = host.blocks_buffer()
         {
             list.keep(buffer);
         }
@@ -3051,7 +3148,15 @@ impl State {
                 } else if !sync.publish.is_empty() {
                     crate::host::settle_for_fence();
                 }
+                // Retry once: VIEW_BLOCKS place can refuse mid-wipe / FULL,
+                // then succeed after orphan heal on the second call.
+                let mut again = Vec::new();
                 for (index, handle, key) in sync.publish {
+                    if !host.publish_uploaded_slot(index, handle, key) {
+                        again.push((index, handle, key));
+                    }
+                }
+                for (index, handle, key) in again {
                     let _ = host.publish_uploaded_slot(index, handle, key);
                 }
                 host.texture_views_remade();
@@ -3087,7 +3192,16 @@ impl State {
             return;
         }
         let budget = if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            // First-frame early pass: 160 MiB on a 12 GB planning budget so
+            // more bindless textures land before the title's first draws
+            // (was 128; staging band is already 192 MiB/frame).
+            let vram = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+            let bytes = if crate::residency::prefetch_soft_staging(vram) >= 1 << 30 {
+                160 << 20
+            } else {
+                64 << 20
+            };
+            (early_ms, bytes)
         } else {
             return;
         };
@@ -3217,8 +3331,13 @@ impl State {
         let per_frame = match asked {
             Some(mb) => mb << 20,
             None => {
-                let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
-                if crate::residency::limited_host_ram() {
+                let budget = memory.map(|[budget, ..]| budget);
+                let base = staging_budget_per_frame(budget);
+                // Limited-RAM hosts used to clamp every card to 128 MiB, which
+                // erased the 192 MiB 12 GB band. Keep 128 only below 11 GiB.
+                if crate::residency::limited_host_ram()
+                    && crate::residency::prefetch_soft_staging(budget) < 1 << 30
+                {
                     base.min(128 << 20)
                 } else {
                     base
@@ -3356,6 +3475,7 @@ impl State {
         };
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
+        let vram_budget = memory.map(|[budget, ..]| budget);
         let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {
@@ -3365,6 +3485,7 @@ impl State {
                 crate::residency::critical_commit(),
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
+                crate::residency::prefetch_soft_staging(vram_budget),
             )
         };
 
@@ -3372,7 +3493,6 @@ impl State {
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
         let frame_pass = !required && !baking && sync.is_none();
-        let vram_budget = memory.map(|[budget, ..]| budget);
         let span = match texspk_pass_ms() {
             Some(cap) if frame_pass => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
@@ -4489,9 +4609,18 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn slot_line(heap: &crate::descriptor::Heap, from: &str, at: usize, index: u32) -> String {
         let title = heap.handle(index).and_then(crate::descriptor::view);
+        // `describe_slot` / `kept_in` are host-keyed under VIEW_BLOCKS; the
+        // texture queue stays title-keyed.
         let host: String = heap
             .host()
-            .and_then(|h| h.describe_slot(index))
+            .and_then(|h| {
+                let slot = if h.blocks_gpu().is_some() {
+                    h.slot(index)?
+                } else {
+                    index
+                };
+                h.describe_slot(slot)
+            })
             .unwrap_or_else(|| "none".into())
             .chars()
             .take(90)
@@ -4679,7 +4808,7 @@ impl State {
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                            .is_some_and(|host| group.needs_snapshot(heap, host, table))
                     }),
                     _ => false,
                 };
@@ -4694,6 +4823,32 @@ impl State {
             }
         }
         let mut made = Few::default();
+        // Contiguous block-mapped tables: keep title slots, but pass the host
+        // run's first slot as user data so shaders index the remapped heap.
+        for group in &plan.groups {
+            let slot = group.slot;
+            if selected_slot(&fresh, slot) {
+                continue;
+            }
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let Some(heap) = self.heap_of(table) else {
+                continue;
+            };
+            let Some(host) = heap.host().filter(|h| h.blocks_gpu().is_some()) else {
+                continue;
+            };
+            let Some(first) = heap.index(table) else {
+                continue;
+            };
+            let last = heap
+                .index(table + u64::from(group.max_dword) * 4)
+                .unwrap_or(first);
+            if let Some(at) = host.run(first, last) {
+                made.push((slot, at * 32));
+            }
+        }
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -4727,23 +4882,24 @@ impl State {
                 selected.sort_unstable();
                 selected.dedup();
             }
-            let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
-            let last = table.checked_add(u64::from(n - 1) * 32);
+            let (start, end) = fresh_table_range(group, &selected, host.count());
+            let n = end - start;
+            let last = table.checked_add(u64::from(end.saturating_sub(1)) * 32);
             if n > crate::descriptor::host::DYNAMIC
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words).
+            // The used slice and what its entries hold (record words).
             let key = {
                 let mut h = RecordHash::default();
-                for k in 0..n {
+                for k in start..end {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
-                (table, n, h.0)
+                (table, start, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = ReadyReader {
@@ -4754,7 +4910,7 @@ impl State {
                 depth: false,
             };
             if let Some(known) = self.fresh_tables.get_mut(&key) {
-                let first = known.first;
+                let base = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
@@ -4762,7 +4918,7 @@ impl State {
                     if depth {
                         TESTED_DEPTH.set((reader.tested_depth, true));
                     }
-                    made.push((slot, first * 32));
+                    made.push((slot, base * 32));
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
@@ -4791,30 +4947,35 @@ impl State {
                     // need not do again.)
                     known.note_ready(list.epoch(), reader, depth);
                 }
-                made.push((slot, first * 32));
+                made.push((slot, base * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = host.dynamic_settled(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            // Virtual slot 0 for the shader: entry `k` is at `base + k`.
+            let base = first.saturating_sub(start);
+            self.fresh_tables.insert(key, FreshTable { first: base, epoch: 0, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let title_bound = if host.blocks_gpu().is_some() {
+                host.title()
+            } else {
+                host.count()
+            };
+            let title_first =
+                heap.index(table).filter(|first| first.saturating_add(end) <= title_bound);
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
                 let frame = crate::frame::current();
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                for k in (start..end).filter(|&k| n <= 64 || group.entry(k).is_some()) {
                     host.slot_tabled_in(title + k, frame);
                 }
             }
@@ -4829,10 +4990,10 @@ impl State {
             }
             let mut batch = TABLE_BATCH.with(|b| std::mem::take(&mut *b.borrow_mut()));
             batch.clear();
-            // The whole range: a shader may index past the entries its
-            // used-resource list names (descriptor arrays).
-            for k in 0..n {
-                let index = first + k;
+            // The used range: a shader may index past the entries its
+            // used-resource list names (descriptor arrays) within it.
+            for k in start..end {
+                let index = base + k;
                 let used = group.entry(k);
                 let in_selected = used.is_none() && selected.binary_search(&k).ok().is_some();
                 let epoch = list.epoch();
@@ -4940,7 +5101,7 @@ impl State {
             }
             host.flush_table_batch(&mut batch);
             TABLE_BATCH.with(|b| *b.borrow_mut() = batch);
-            made.push((slot, first * 32));
+            made.push((slot, base * 32));
         }
         made
     }
@@ -5919,6 +6080,7 @@ impl ReadyReader {
 }
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
+/// `first` is the virtual slot 0 (`dynamic_first - start_entry`).
 struct FreshTable {
     first: u32,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
@@ -5927,6 +6089,31 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<ReadyReader>,
+}
+
+/// The `[start, end)` descriptor entry range a fresh table needs for `group`
+/// and any constant-selected indices. Only that slice is reserved in dynamic
+/// slots; the shader still addresses entry `k` from virtual slot 0.
+fn fresh_table_range(group: &TableGroup, selected: &[u32], _mirrored: u32) -> (u32, u32) {
+    let mut start = u32::MAX;
+    let mut end = 0u32;
+    for u in &group.entries {
+        let k = u.table_offset_dwords / 8;
+        start = start.min(k);
+        end = end.max(k + 1);
+    }
+    for &k in selected {
+        start = start.min(k);
+        end = end.max(k + 1);
+    }
+    end = end.max(group.max_dword / 8 + 1);
+    if start == u32::MAX {
+        start = 0;
+    }
+    if end <= start {
+        end = start + 1;
+    }
+    (start, end)
 }
 
 impl FreshTable {
@@ -6293,12 +6480,12 @@ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std:
 /// Effective per-frame texture pass cap in milliseconds from the configured
 /// `VICTORY_TEXSPK_PASS_MS` baseline.
 ///
-/// Cards with > 12 GiB VRAM and free room get twice the baseline cap (capped
-/// at 1000 ms) so larger staging budgets can drain, and an active catch-up
-/// burst (`on_time >= 1024`, `room`, not pressured) triples the baseline cap
-/// instead of being clamped back down to the calm-frame cap. Cards at
-/// `<= 12 GiB`, full cards (`!room`), or pressured host RAM keep the baseline
-/// cap.
+/// Cards with >= 11 GiB reported budget and free room get 1.5× the baseline
+/// cap (2× above 12 GiB), capped at 1000 ms. The 11 GiB floor covers a 12 GB
+/// card (RTX 3080) whose planning budget is capped ~1 GiB under the adapter
+/// (`VICTORY_VRAM_BUDGET_MB=11264`); an active catch-up burst triples the
+/// baseline instead. Full cards (`!room`) or pressured host RAM keep the
+/// baseline.
 fn texspk_cap_ms(
     base_cap_ms: u64,
     vram_budget: Option<u64>,
@@ -6314,6 +6501,8 @@ fn texspk_cap_ms(
         base_cap_ms.saturating_mul(3)
     } else if vram_budget.is_some_and(|b| b > 12 * GIB) {
         base_cap_ms.saturating_mul(2)
+    } else if vram_budget.is_some_and(|b| b >= 11 * GIB) {
+        base_cap_ms.saturating_mul(3) / 2
     } else {
         base_cap_ms
     };
@@ -6321,12 +6510,15 @@ fn texspk_cap_ms(
 }
 
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
-/// budget (`None` keeps the 192 MiB 12 GiB baseline).
+/// budget (`None` keeps the 192 MiB 12 GiB baseline). Cards in the 8–10 GiB
+/// band get a tighter cap; a 12 GiB card (RTX 3080 12 GB) keeps the baseline.
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
     match vram_budget {
         Some(budget) if budget <= 6 * GIB => 96 * MIB,
+        Some(budget) if budget <= 10 * GIB => 128 * MIB,
+        Some(budget) if budget <= 12 * GIB => 192 * MIB,
         Some(budget) if budget >= 20 * GIB => 384 * MIB,
         Some(budget) if budget > 12 * GIB => 256 * MIB,
         _ => 192 * MIB,
@@ -6336,6 +6528,74 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn take_tables_moves_holdings_so_a_cut_part_can_release_alone() {
+        let mut continuing = super::State::default();
+        continuing.push_dynamic_for_test(0x11, 3, 100, 16);
+        continuing.push_dynamic_for_test(0x11, 3, 200, 32);
+        assert_eq!(continuing.dynamic_ranges(), 2);
+
+        let mut earlier = continuing.take_tables();
+        assert_eq!(continuing.dynamic_ranges(), 0, "continuing part must allocate fresh tables");
+        assert_eq!(earlier.dynamic_ranges(), 2);
+
+        continuing.push_dynamic_for_test(0x11, 3, 400, 8);
+        assert_eq!(continuing.dynamic_ranges(), 1);
+
+        // Earlier part finishes first: its slots go back without touching the
+        // continuing part's holdings (heap 0x11 is not registered; drain only).
+        earlier.tables_done();
+        assert_eq!(earlier.dynamic_ranges(), 0);
+        assert_eq!(continuing.dynamic_ranges(), 1);
+        continuing.tables_done();
+        assert_eq!(continuing.dynamic_ranges(), 0);
+    }
+
+    #[test]
+    fn fresh_tables_start_at_their_first_used_entry() {
+        use super::{ResourceType, RootType, UsedResource};
+        let used = |dwords: u32| UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            table_offset_dwords: dwords,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let a = used(120 * 8);
+        let b = used(123 * 8);
+        let group = super::TableGroup {
+            slot: 0,
+            has_cbv: true,
+            has_uav: false,
+            max_dword: 123 * 8,
+            entries: vec![a, b],
+            indexed: Vec::new(),
+            by_descriptor: vec![(120, 0), (123, 1)],
+        };
+        assert_eq!(super::fresh_table_range(&group, &[], 737_856), (120, 124));
+        assert_eq!(super::fresh_table_range(&group, &[50, 200], 737_856), (50, 201));
+
+        let Some(heap) = crate::descriptor::host::HostHeap::new(false, 256) else {
+            return; // no host GPU
+        };
+        let (start, end) = super::fresh_table_range(&group, &[], heap.count());
+        let n = end - start;
+        assert_eq!((start, end, n), (120, 124, 4));
+        let first = heap.dynamic(n).expect("dynamic slots");
+        let base = first.saturating_sub(start);
+        // Shader: `(user_data + table_offset_dwords * 4) >> 5`.
+        let index_a = (base * 32).wrapping_add(a.table_offset_dwords * 4) >> 5;
+        let index_b = (base * 32).wrapping_add(b.table_offset_dwords * 4) >> 5;
+        assert_eq!(index_a, first);
+        assert_eq!(index_b, first + 3);
+        let next = heap.dynamic(1).expect("next");
+        assert_eq!(next, first + 4, "only 4 dynamic slots reserved, not 124");
+        heap.release_many(heap.id(), &[(first, n), (next, 1)]);
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {
@@ -6355,10 +6615,15 @@ mod tests {
     fn texspk_cap_scales_with_vram_and_catchup() {
         use super::texspk_cap_ms;
         const GIB: u64 = 1 << 30;
-        // 12 GiB baseline keeps 8 ms when calm and scales to 24 ms on catchup.
-        assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, false), 8);
+        // 12 GiB cards get 1.5× calm-frame budget (RTX 3080 12 GB), including
+        // the 11264 MB planning cap (~11 GiB) used by Play-VIctory.cmd.
+        assert_eq!(texspk_cap_ms(8, Some(11 * GIB), true, false, false), 12);
+        assert_eq!(texspk_cap_ms(8, Some(11_264 << 20), true, false, false), 12);
+        assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, false), 12);
         assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, true), 24);
-        // >12 GiB (e.g. 16 GiB RTX 5080) with room doubles calm cap to 16 ms, 24 ms on catchup.
+        // 10 GiB band stays at baseline.
+        assert_eq!(texspk_cap_ms(8, Some(10 * GIB), true, false, false), 8);
+        // >12 GiB (e.g. 16 GiB) with room doubles calm cap to 16 ms, 24 ms on catchup.
         assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, false), 16);
         assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, true), 24);
         // Full card or host-RAM pressure never expands the cap.
@@ -6375,14 +6640,19 @@ mod tests {
         assert_eq!(staging_budget_per_frame(None), 192 * MIB);
         assert_eq!(staging_budget_per_frame(Some(4 * GIB)), 96 * MIB);
         assert_eq!(staging_budget_per_frame(Some(6 * GIB)), 96 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(8 * GIB)), 192 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(8 * GIB)), 128 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(10 * GIB)), 128 * MIB);
         assert_eq!(staging_budget_per_frame(Some(12 * GIB)), 192 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(11_264 << 20)), 192 * MIB);
         assert_eq!(staging_budget_per_frame(Some(13 * GIB)), 256 * MIB);
         assert_eq!(staging_budget_per_frame(Some(14 * GIB)), 256 * MIB);
         assert_eq!(staging_budget_per_frame(Some(16 * GIB)), 256 * MIB);
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+        // Limited-RAM clamp keeps 128 on ≤10 GiB but leaves the 12 GB band.
+        assert_eq!(crate::residency::prefetch_soft_staging(Some(10 * GIB)), GIB / 2);
+        assert_eq!(crate::residency::prefetch_soft_staging(Some(11_264 << 20)), GIB);
     }
 
     /// The bake's decoration records: the range at byte 0x78 of its

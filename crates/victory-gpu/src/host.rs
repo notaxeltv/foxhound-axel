@@ -534,7 +534,18 @@ pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
+        // Limited hosts reclaim sooner; a 12 GB planning budget can wait a
+        // few more submissions (fewer page faults) without the 64-lag of
+        // unlimited RAM boxes.
+        let default = if crate::residency::limited_host_ram() {
+            let mb = std::env::var("VICTORY_VRAM_BUDGET_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if mb >= 11_264 { 24 } else { 16 }
+        } else {
+            64
+        };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
@@ -2388,8 +2399,17 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
+                // Limited hosts (≤32 GiB RAM) normally keep 128 MiB of idle
+                // scratch; a 12 GB card (≥11 GiB planning budget) can hold
+                // 384 MiB without the commit spikes of SPARE_KEPT (1 GiB).
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
+                } else if crate::residency::limited_host_ram()
+                    && crate::residency::prefetch_soft_staging(
+                        host().and_then(|h| h.video_memory()).map(|[b, ..]| b),
+                    ) >= 1 << 30
+                {
+                    SPARE_MOST * 3
                 } else {
                     SPARE_MOST
                 };
@@ -2844,6 +2864,8 @@ unsafe impl Send for ListUpload {}
 
 const LIST_UPLOAD_MAX_BUCKET: u64 = 16 << 20;
 const LIST_UPLOAD_POOL_LIMIT: u64 = 64 << 20;
+/// Idle list-upload pool on ≥11 GiB planning budgets (RTX 3080 12 GB).
+const LIST_UPLOAD_POOL_TWELVE: u64 = 128 << 20;
 const LIST_UPLOAD_POOL_PRESSURED: u64 = 16 << 20;
 
 static LIST_UPLOAD_POOL: Mutex<(Vec<ListUpload>, u64)> = Mutex::new((Vec::new(), 0));
@@ -2870,6 +2892,12 @@ fn give_list_uploads(uploads: Vec<ListUpload>) {
     }
     let limit = if crate::residency::pressured() {
         LIST_UPLOAD_POOL_PRESSURED
+    } else if crate::residency::limited_host_ram()
+        && crate::residency::prefetch_soft_staging(
+            host().and_then(|h| h.video_memory()).map(|[b, ..]| b),
+        ) >= 1 << 30
+    {
+        LIST_UPLOAD_POOL_TWELVE
     } else {
         LIST_UPLOAD_POOL_LIMIT
     };
@@ -9486,7 +9514,7 @@ fn split_line(frames: f64) {
     {
         static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LINES.fetch_add(1, Ordering::Relaxed) % 3 == 2 {
-            for line in crate::descriptor::slots_in_use(737_855) {
+            for line in crate::descriptor::slots_in_use(crate::descriptor::host::capped_title_room()) {
                 tracing::info!("{line}");
             }
         }

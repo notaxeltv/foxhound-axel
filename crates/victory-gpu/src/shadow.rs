@@ -203,9 +203,14 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
         return (16, 512);
     };
     let budget_mb = budget_bytes >> 20;
+    const ELEVEN_GIB_MB: u64 = 11 * 1024;
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
-    if budget_mb <= TWELVE_GIB_MB {
+    // RTX 3080 12 GB / VICTORY_VRAM_BUDGET_MB=11264 sits in the ≤12 GiB band
+    // but needs more card-buffer room than the old 18%/2048 ceiling (~2.0 GiB).
+    if budget_mb >= ELEVEN_GIB_MB && budget_mb <= TWELVE_GIB_MB {
+        (16, (budget_mb * 23 / 100).clamp(2048, 2560))
+    } else if budget_mb <= TWELVE_GIB_MB {
         (16, (budget_mb * 18 / 100).clamp(512, 2048))
     } else if budget_mb < TWENTY_GIB_MB {
         (4, 2048)
@@ -6429,10 +6434,12 @@ pub(crate) fn exact_alloc_size(len: u64) -> u64 {
 
 /// Byte budget for quarantined + ready recycled buffers in [`exact`]
 /// (`VICTORY_EXACT_POOL_MB`; `0` disables pooling and bucket rounding; unset
-/// defaults to 256 MiB under limited host RAM, else 320 MiB).
-fn exact_pool_limit_from(limited_ram: bool, override_mb: Option<u64>) -> u64 {
+/// defaults to 384 MiB on limited hosts with a ≥11 GiB planning budget
+/// (RTX 3080 12 GB), 256 MiB on other limited hosts, else 320 MiB).
+fn exact_pool_limit_from(limited_ram: bool, twelve_gb: bool, override_mb: Option<u64>) -> u64 {
     match override_mb {
         Some(mb) => mb.saturating_mul(1 << 20),
+        None if limited_ram && twelve_gb => 384 << 20,
         None if limited_ram => 256 << 20,
         None => 320 << 20,
     }
@@ -6444,7 +6451,11 @@ fn exact_pool_limit() -> u64 {
         let asked = std::env::var("VICTORY_EXACT_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
-        exact_pool_limit_from(crate::residency::limited_host_ram(), asked)
+        let twelve_gb = std::env::var("VICTORY_VRAM_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|mb| mb >= 11_264);
+        exact_pool_limit_from(crate::residency::limited_host_ram(), twelve_gb, asked)
     })
 }
 
@@ -6942,13 +6953,15 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 18% of
-        // the budget, 512 to 2048 MiB.
+        // Unknown (WARP / query failure): the old baseline. < 11 GiB: 18% of
+        // the budget, 512 to 2048 MiB. 11–12 GiB (RTX 3080 12 GB / 11264 MB):
+        // 23% capped 2048–2560 so the planning budget keeps card-buffer room.
         assert_eq!(default_card_limits_mb(None), (16, 512));
         assert_eq!(default_card_limits_mb(Some(2 * GIB)), (16, 512));
         assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1474));
-        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
-        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
+        assert_eq!(default_card_limits_mb(Some(10 * GIB)), (16, 1843));
+        assert_eq!(default_card_limits_mb(Some(11_264 * MIB)), (16, 2560));
+        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2560));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
         assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
@@ -7106,11 +7119,13 @@ mod exact_tests {
     #[test]
     fn exact_pool_limit_adapts_to_ram_and_override() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(exact_pool_limit_from(false, None), 320 * MIB);
-        assert_eq!(exact_pool_limit_from(true, None), 256 * MIB);
-        assert_eq!(exact_pool_limit_from(false, Some(0)), 0);
-        assert_eq!(exact_pool_limit_from(true, Some(128)), 128 * MIB);
-        assert_eq!(exact_pool_limit_from(false, Some(u64::MAX)), u64::MAX);
+        assert_eq!(exact_pool_limit_from(false, false, None), 320 * MIB);
+        assert_eq!(exact_pool_limit_from(true, false, None), 256 * MIB);
+        assert_eq!(exact_pool_limit_from(true, true, None), 384 * MIB);
+        assert_eq!(exact_pool_limit_from(false, true, None), 320 * MIB);
+        assert_eq!(exact_pool_limit_from(false, false, Some(0)), 0);
+        assert_eq!(exact_pool_limit_from(true, true, Some(128)), 128 * MIB);
+        assert_eq!(exact_pool_limit_from(false, false, Some(u64::MAX)), u64::MAX);
     }
 
     #[test]

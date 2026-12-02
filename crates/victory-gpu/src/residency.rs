@@ -163,13 +163,39 @@ pub(crate) fn critical_commit() -> bool {
 
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
-pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
+///
+/// On a limited host (≤32 GiB RAM, e.g. this 5950X box) the soft cap starts
+/// once live staging reaches `soft_staging` (half a GiB by default for
+/// 8–10 GB cards; a full GiB when the VRAM planning budget is ≥11 GiB, as on
+/// an RTX 3080 12 GB with `VICTORY_VRAM_BUDGET_MB=11264`).
+pub(crate) fn prefetch_limit(
+    bytes: u64,
+    pressure: bool,
+    critical: bool,
+    limited: bool,
+    staging: u64,
+    soft_staging: u64,
+) -> u64 {
     if critical {
         bytes.min(16 << 20)
-    } else if pressure || (limited && staging >= GIB) {
-        bytes.min(64 << 20)
+    } else if pressure || (limited && staging >= soft_staging) {
+        // Soft throttle: 64 MiB on 8–10 GB cards; 224 MiB once the soft
+        // floor itself is a full GiB (RTX 3080 12 GB / 11264 MB budget),
+        // a bit above the 192 MiB staging band so catch-up can drain backlog.
+        let floor = if soft_staging >= GIB { 224 << 20 } else { 64 << 20 };
+        bytes.min(floor)
     } else {
         bytes
+    }
+}
+
+/// Soft live-staging threshold for [`prefetch_limit`] from the adapter's
+/// planning budget: 1 GiB at ≥11 GiB (12 GB cards), else half a GiB.
+pub(crate) fn prefetch_soft_staging(vram_budget: Option<u64>) -> u64 {
+    if vram_budget.is_some_and(|b| b >= 11 * GIB) {
+        GIB
+    } else {
+        GIB / 2
     }
 }
 
@@ -204,13 +230,22 @@ mod tests {
 
     #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB), 512 << 20);
-        assert_eq!(prefetch_limit(0, true, true, false, 0), 0);
-        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0), 8 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
-        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+        let soft = GIB / 2;
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB, soft), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB / 2, soft), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB / 2 - 1, soft), 512 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB, soft), 512 << 20);
+        assert_eq!(prefetch_limit(0, true, true, false, 0, soft), 0);
+        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0, soft), 8 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, soft), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0, soft), 16 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0, soft), 192 << 20);
+        // 12 GB planning budget keeps the full GiB soft floor and a 192 MiB
+        // soft-throttle floor (matches the 12 GB staging band under catch-up).
+        assert_eq!(prefetch_soft_staging(Some(11 * GIB)), GIB);
+        assert_eq!(prefetch_soft_staging(Some(11_264 << 20)), GIB);
+        assert_eq!(prefetch_soft_staging(Some(10 * GIB)), GIB / 2);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB, GIB), 224 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB / 2, GIB), 512 << 20);
     }
 }

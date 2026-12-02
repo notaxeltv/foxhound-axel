@@ -569,6 +569,14 @@ pub(crate) fn sync_heaps() {
     let mut short = 0u64;
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
+    // Once in thirty frames, whichever submission comes first: rescan sampler
+    // heaps for records that both CreateSampler and write-watch missed
+    // (mandy `samplers_again` / posterized colour tables).
+    let samplers_due = {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last = LAST.load(Relaxed);
+        frame.wrapping_sub(last) >= 30 && LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_ok()
+    };
     let (pages_a_job, records_a_job) = sync_jobs();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
@@ -580,9 +588,36 @@ pub(crate) fn sync_heaps() {
             continue;
         };
         let step = u64::from(step);
-        // Capped host heaps have no counterparts for the title slots reserved
-        // for per-draw tables; raw writes there must not be mirrored.
-        let mirrored_count = heap.desc.count.min(host.count());
+        // Capped host heaps: with VIEW_BLOCKS, title slots past the physical
+        // span still map via `place`; otherwise only `host.count()` exist.
+        let mirrored_count = heap.desc.count.min(if host.blocks_gpu().is_some() {
+            host.title()
+        } else {
+            host.count()
+        });
+        // Mandy: a sampler heap is looked through whole every so often, for
+        // a record the calls and the written pages both missed
+        // (`HostHeap::samplers_again`). Opt-in on this fork (`=1`): early
+        // alternate-target builds with the port on by default TDR'd on the
+        // RTX 3080 12 GB soak before the toggle could be blamed alone.
+        if heap.samplers()
+            && samplers_due
+            && std::env::var_os("VICTORY_SAMPLERS_AGAIN").is_some_and(|v| v != "0")
+        {
+            let mut records = vec![0u8; (u64::from(mirrored_count) * step) as usize];
+            if crate::host::read_into(start as *const u8, &mut records) {
+                let made = host.samplers_again(start, step, &records);
+                if made > 0 {
+                    let so_far = SAMPLERS_AGAIN.fetch_add(u64::from(made), Relaxed) + u64::from(made);
+                    tracing::warn!(
+                        made,
+                        so_far,
+                        frame,
+                        "sampler slots did not show the sampler their record names: made from it"
+                    );
+                }
+            }
+        }
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
@@ -860,6 +895,11 @@ fn sync_jobs() -> (usize, usize) {
 #[cfg(windows)]
 pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// Sampler slots remade by [`HostHeap::samplers_again`] (mandy posterized
+/// colour-table repair; `VICTORY_SAMPLERS_AGAIN=0` disables).
+#[cfg(windows)]
+static SAMPLERS_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The same, of [`SYNCED`]'s pages: those in view memory that was guarded;
 /// bytes read; nanoseconds asking what was written, reading it and comparing
 /// it with what was last seen, making views.
@@ -1024,7 +1064,9 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
         .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
         .filter(|heap| !heap.samplers())
         .filter_map(|heap| heap.host.get()?.as_ref())
-        .max_by_key(|host| host.count())?;
+        // Prefer the title's own span under VIEW_BLOCKS (host `count` is the
+        // capped block room, not how many title slots the heap covers).
+        .max_by_key(|host| host.title().max(host.count()))?;
     Some(f(host))
 }
 
