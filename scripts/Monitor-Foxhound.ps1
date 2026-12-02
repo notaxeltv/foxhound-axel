@@ -25,13 +25,35 @@ param(
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'off',
     [switch]$Panel,
     [switch]$MemoryMap,
-    [hashtable]$More = @{},
+    # Hashtable from an interactive PowerShell session, OR a string for -File:
+    #   -More 'VICTORY_AMBIENT=0.5;VICTORY_AMBIENT_SPECULAR=0'
+    $More = @{},
     [string]$SummarizeLog = ''
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $PSBoundParameters.ContainsKey('Panel')) { $Panel = $true }
 if (-not $PSBoundParameters.ContainsKey('MemoryMap')) { $MemoryMap = $true }
+
+function ConvertTo-MoreTable($Value) {
+    if ($null -eq $Value) { return @{} }
+    if ($Value -is [hashtable]) { return $Value }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $h = @{}
+        foreach ($k in $Value.Keys) { $h["$k"] = "$($Value[$k])" }
+        return $h
+    }
+    $h = @{}
+    foreach ($part in ("$Value" -split '[;\r\n]+')) {
+        $part = $part.Trim()
+        if (-not $part) { continue }
+        $eq = $part.IndexOf('=')
+        if ($eq -lt 1) { throw "Bad -More entry (want NAME=value): $part" }
+        $h[$part.Substring(0, $eq).Trim()] = $part.Substring($eq + 1).Trim()
+    }
+    return $h
+}
+$More = ConvertTo-MoreTable $More
 
 function Summarize-VictoryLog([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { throw "No log: $Path" }
