@@ -145,16 +145,26 @@ Write-Host "Log: $log"
 Write-Host "On screen: Statistics panel (F3 toggles). Watch 'frame times:' lines every ~1s."
 Write-Host "After quit: .\scripts\Monitor-Foxhound.ps1 -SummarizeLog `"$log`""
 
+# victory.exe logs on stderr; with $ErrorActionPreference=Stop, 2>&1 turns those
+# into terminating ErrorRecords. Capture as text without stopping the run.
 Push-Location $VictoryDir
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 try {
     & $victory run $GameDir --console $Console --execute 2>&1 | ForEach-Object {
-        $line = "$_"
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            $line = $_.Exception.Message
+            if (-not $line) { $line = "$_" }
+        } else {
+            $line = "$_"
+        }
         $writer.WriteLine($line)
-        if ($line -match 'frame times:|device removed|host GPU failure|no room for more|display\s|console\s') {
+        if ($line -match 'frame times:|device removed|host GPU failure|no room for more|display\s|console\s|build\s|mapped at') {
             Write-Host $line
         }
     }
 } finally {
+    $ErrorActionPreference = $prevEap
     Pop-Location
     $writer.Dispose()
 }
