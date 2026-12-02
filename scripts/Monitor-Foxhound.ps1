@@ -1,4 +1,4 @@
-# Monitor a stock Foxhound / victory run: on-screen panel + frame-time lines in the log.
+﻿# Monitor a stock Foxhound / victory run: on-screen panel + frame-time lines in the log.
 #
 # Use with the official zip (Foxhound.exe + victory.exe) OR a repo build.
 #
@@ -40,7 +40,7 @@ function Summarize-VictoryLog([string]$Path) {
         ForEach-Object { $_.Line }
     $fts = @(Select-String -LiteralPath $Path -Pattern 'frame times:\s+(\d+) frames, median ([\d.]+) ms, p95 ([\d.]+), p99 ([\d.]+), longest ([\d.]+); (\d+) over 50 ms, (\d+) over 100 ms')
     if ($fts.Count -eq 0) {
-        Write-Host '(no frame-times lines yet — play ~30s with the window focused)'
+        Write-Host '(no frame-times lines yet - play ~30s with the window focused)'
         return
     }
     $last = $fts[-1]
@@ -121,7 +121,7 @@ if ($wantDlss) {
         $settings.VICTORY_DLSS_MODE = $mode
         $settings.VICTORY_STREAMLINE_DIR = $sl
     } else {
-        Write-Host "No Streamline in $sl — continuing without DLSS."
+        Write-Host "No Streamline in $sl - continuing without DLSS."
     }
 }
 
